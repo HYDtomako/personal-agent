@@ -1,15 +1,13 @@
-# pi-agent
+# personal-agent
 
-本仓库是跑在你电脑上的个人 Agent（PA）运行时；「咕嘎一号」/ Grok Bot 是入口和迁移面（桌面窗口、Telegram），不是另一套要单独部署的服务。
-
-住在你电脑上的个人 agent：浏览器打开一个本地页面就能跟它说话，它能查资料、记事、定任务，也能在你的工作目录里真的动手改文件、跑命令。
+住在你电脑上的个人 agent：浏览器打开一个本地页面就能跟它说话，它能查资料、记事、定任务，也能在你的工作目录里真的动手改文件、跑命令。本仓库是它的运行时——一个本机 HTTP 服务加一个单页；Telegram 是可选的对话渠道，不配也能用。
 
 大脑是 [pi](https://github.com/earendil-works/pi)（coding agent），界面是本机 HTTP 服务 + 一个单页（无构建、无前端依赖）。npm 零依赖（`package.json` 不装第三方包），需要本机已安装的 pi，以及按功能另装的可选运行时（herdr、yt-dlp、Telegram 代理、Notion、浏览器/桌面工具）。Node 24 直接跑 TypeScript。
 
 > MIT 许可，见 [LICENSE](LICENSE)。Telegram 是主要对话入口，只用本机页面也可以；QQ bot 与 Notion 长期记忆是可选集成，不配也能用。
 
 ```
-桌面窗口 / 浏览器 (127.0.0.1:8787)
+桌面窗口 / 浏览器（本地页面）
     │  POST /api/send       发消息
     │  GET  /api/events     SSE：文字增量、工具调用、用量
     ▼
@@ -54,7 +52,7 @@ npm run app:install                                          # 可选：装桌�
 
 `config.json` 含密钥，`.gitignore` 已排除。`telegram` 段与 `tg-bridge.mjs`、`app/launch.ts` 对齐：`enabled`、`token`、`apiBase`、`proxy`、`allowFrom`、`pollTimeoutSec`。`enabled` 默认 `false`，复制后不会去连 Telegram。改成 `true` 时必须换成真实 bot token；`allowFrom` 留空时桥只回显你的 Telegram id，不把消息转进 PA。`apiBase` 默认 `https://api.telegram.org`，`proxy` 默认 `socks5h://127.0.0.1:10808`（空字符串会被配置校验拒绝）。`workspace/.pi/SYSTEM.md` 建议按自己的习惯改写，同样不要提交个人内容。CA 不绑定具体执行器，模板里也不写死某一台机器的绝对路径。
 
-双击桌面上的「咕嘎一号」即可：同时确保 PA 主服务和 Telegram 桥接都在运行，重复点击不会另起实例。项目目录里的 `start-pa.bat` 用于正常启动，`restart-pa.bat` 用于只重启本项目的这两个进程，不操作 QQbot；不另外创建桌面重启图标。也可以 `npm start` 只起主服务、自己开页面。`config.json` 里的 `agent.userId` 是记忆归档用的键，随便起个名字（默认 `me`）。
+双击桌面图标即可：同时确保 PA 主服务和 Telegram 桥接都在运行，重复点击不会另起实例。项目目录里的 `start-pa.bat` 用于正常启动，`restart-pa.bat` 用于只重启本项目的这两个进程，不操作 QQbot；不另外创建桌面重启图标。也可以 `npm start` 只起主服务、自己开页面。`config.json` 里的 `agent.userId` 是记忆归档用的键，随便起个名字（默认 `me`）。
 
 ## 桌面图标
 
@@ -274,7 +272,7 @@ config.agent.maxToolCalls 默认 100，观察到超额工具启动事件时停�
 ## 排障
 
 - **双击图标没反应**：主服务日志在 `memory/server.log`，Telegram 日志在 `memory/telegram.log`；启动失败会弹窗说明原因。
-- **Telegram 不回复、网页正常**：再次点击「咕嘎一号」会补启动缺失的桥接，不会重复启动主服务。若桥接仍在运行但网络卡住，可双击项目目录里的 `restart-pa.bat`。Telegram 仍依赖配置的代理可用；单实例保护不能替代网络连接。重启会中断 PA 正在执行的任务，但不会清空对话或记忆。
+- **Telegram 不回复、网页正常**：再次点击桌面图标会补启动缺失的桥接，不会重复启动主服务。若桥接仍在运行但网络卡住，可双击项目目录里的 `restart-pa.bat`。Telegram 仍依赖配置的代理可用；单实例保护不能替代网络连接。重启会中断 PA 正在执行的任务，但不会清空对话或记忆。
 - **页面打不开**：看 `memory/server.log` 里有没有 `[gui] 已启动`；端口被占就改 `gui.port`。
 - **想留个黑窗口看日志**：`start.bat`，或者 `node app/launch.ts --console`（前台跑，Ctrl+C 一起退）。
 - **回复很慢或超时**：`pi.thinking` 越低越快（默认 `minimal`）；重活会跑满整个流程，正常。
