@@ -4,12 +4,13 @@ import os from "node:os";
 import path from "node:path";
 import { createServer } from "node:http";
 import { pathToFileURL } from "node:url";
-import { NotionMemory } from "../src/notion-memory.ts";
+import { formatMemoryIndexPrompt, NotionMemory } from "../src/notion-memory.ts";
 
 /**
- * 记忆目录（索引表）两件事的自测，不碰真实 Notion：
+ * 记忆目录（索引表）自测，不碰真实 Notion：
  *  A. 磁盘快照降级链：快照命中、快照损坏按不存在、失败/空返回不覆盖已有快照、脏标记失效内存缓存
  *  B. 目录行重算：条数与关键词统计、行文本生成、0 条分类跳过、文本未变不 PATCH
+ *  C. 注入预算：包括标题和说明，保留检索入口及目录行 ID
  */
 
 process.env.NOTION_TOKEN = "selftest-token";
@@ -405,39 +406,39 @@ async function partB() {
     });
 
     await test("B2 行文本生成与索引表现有格式一致", async () => {
-      const current = { title: "memory 20 · 事实与配置", content: "20 条事实与配置，逐条见页面正文" };
-      const next = buildIndexRowText("memory", { count: 21, keywords: "coding｜委派｜CA" }, current);
+      const current = { title: "memory 20 · 事实与配置", content: "20 条事实与配置，逐条见页面正文", keywords: "工具｜配置" };
+      const next = buildIndexRowText("memory", { count: 21 }, current);
       assert.deepEqual(next, {
         title: "memory 21 · 事实与配置",
         content: "21 条事实与配置，逐条见页面正文",
-        keywords: "coding｜委派｜CA",
+        keywords: "工具｜配置",
       });
       // 行内已有说法以行内为准（不覆盖人手写的文案）
       assert.equal(
-        buildIndexRowText("project", { count: 5, keywords: "pi-agent" }, { title: "project 4 · 项目状态", content: "4 条项目状态" }).title,
+        buildIndexRowText("project", { count: 5 }, { title: "project 4 · 项目状态", content: "4 条项目状态", keywords: "" }).title,
         "project 5 · 项目状态",
       );
       // 标题里没有说法（只有数字）时用内置说法，不生成 `memory 3 · 3`
       assert.equal(
-        buildIndexRowText("memory", { count: 3, keywords: "" }, { title: "memory · 20", content: "20 条长期记忆" }).title,
+        buildIndexRowText("memory", { count: 3 }, { title: "memory · 20", content: "20 条长期记忆", keywords: "" }).title,
         "memory 3 · 事实与配置",
       );
       // 内容列沿用该列自己的说法，只换开头的条数（不把「答题方式与做法」改成标题那句）
       assert.equal(
-        buildIndexRowText("taste", { count: 19, keywords: "" }, {
+        buildIndexRowText("taste", { count: 19 }, {
           title: "taste 18 · 怎么答、怎么做",
-          content: "18 条答题方式与做法，逐条见页面正文",
+          content: "18 条答题方式与做法，逐条见页面正文", keywords: "",
         }).content,
         "19 条答题方式与做法，逐条见页面正文",
       );
       // 内容列完全没有条数前缀时不动它（不编造文案）
       assert.equal(
-        buildIndexRowText("taste", { count: 2, keywords: "" }, { title: "旧表行", content: "只写了说明" }).content,
+        buildIndexRowText("taste", { count: 2 }, { title: "旧表行", content: "只写了说明", keywords: "" }).content,
         "只写了说明",
       );
       // 内容列空着才用内置说法补一句
       assert.equal(
-        buildIndexRowText("taste", { count: 2, keywords: "" }, { title: "", content: "" }).content,
+        buildIndexRowText("taste", { count: 2 }, { title: "", content: "", keywords: "" }).content,
         "2 条怎么答、怎么做",
       );
       // 0 条分类根本不进统计 → 调用方无从生成清空行
@@ -472,7 +473,7 @@ async function partB() {
         memoryRow({ text: "周三交稿", keywords: "CA", id: "m2" }),
       ];
       const indexRows = [
-        indexRow({ group: "memory", title: "memory 20 · 事实与配置", content: "20 条事实与配置，逐条见页面正文", keywords: "旧关键词", id: "idx-memory" }),
+        indexRow({ group: "memory", title: "memory 20 · 查事实和配置", content: "用 recall(kind=memory) 搜具体对象。", keywords: "工具配置", id: "idx-memory" }),
         indexRow({ group: "profile", title: "profile 2 · 每轮必带的架构规则", content: "2 条每轮必带的架构规则，逐条见页面正文", keywords: "Notion", id: "idx-profile" }),
       ];
       const calls = installFetch(memoryRows, indexRows);
@@ -482,13 +483,11 @@ async function partB() {
       assert.equal(patches.length, 1, "只 PATCH 一次");
       assert.equal(patches[0].pathname, "/v1/pages/idx-memory", "只改「分组=memory」那一行");
       const props = patches[0].body.properties;
-      assert.deepEqual(Object.keys(props).sort(), ["名称", "内容", "关键词"].sort(), "只动名称/内容/关键词三类文本属性");
-      assert.equal(props["名称"].title[0].text.content, "memory 2 · 事实与配置");
-      assert.equal(props["内容"].rich_text[0].text.content, "2 条事实与配置，逐条见页面正文");
-      assert.equal(props["关键词"].rich_text[0].text.content, "coding｜委派｜CA");
+      assert.deepEqual(Object.keys(props), ["名称"], "更新条数时保留目录说明和手写关键词");
+      assert.equal(props["名称"].title[0].text.content, "memory 2 · 查事实和配置");
       const out = stderr.join("");
       assert.ok(out.includes("（原值，回滚用）"), `PATCH 前要打印原值：${out}`);
-      assert.ok(out.includes("20 条事实与配置，逐条见页面正文") && out.includes("旧关键词"), `原值内容要完整：${out}`);
+      assert.ok(out.includes("用 recall(kind=memory) 搜具体对象。") && out.includes("工具配置"), `原值内容要完整：${out}`);
       assert.ok(out.includes("已更新"), `更新后要日志：${out}`);
     });
 
@@ -548,12 +547,12 @@ async function partB() {
         return true;
       };
       const memoryRows = [memoryRow({ text: "汇报先给结论", kind: "taste", keywords: "汇报风格", id: "m2" })];
-      const indexRows = [indexRow({ group: "taste", title: "taste 18 · 怎么答、怎么做", content: "18 条答题方式与做法，逐条见页面正文", keywords: "旧", titleProp: "清单", id: "idx-taste" })];
+      const indexRows = [indexRow({ group: "taste", title: "taste 18 · 怎么答、怎么做", content: "18 条答题方式与做法，逐条见页面正文", keywords: "", keywords: "旧", titleProp: "清单", id: "idx-taste" })];
       const calls = installFetch(memoryRows, indexRows);
       assert.equal(await syncIndexRow("taste"), "patched");
       const patch = calls.find((call) => call.method === "PATCH");
       assert.ok(patch, "应有一次 PATCH");
-      assert.deepEqual(Object.keys(patch.body.properties).sort(), ["关键词", "内容", "清单"].sort(), "标题列名跟着真实表结构走");
+      assert.deepEqual(Object.keys(patch.body.properties).sort(), ["内容", "清单"].sort(), "标题列名跟着真实表结构走");
       assert.equal(patch.body.properties["清单"].title[0].text.content, "taste 1 · 怎么答、怎么做");
     });
   } finally {
@@ -565,6 +564,26 @@ async function partB() {
 async function main() {
   await partA();
   await partB();
+  await test("C1 短目录原样带入，空目录不生成提示", () => {
+    assert.equal(formatMemoryIndexPrompt(" \n"), "");
+    assert.ok(formatMemoryIndexPrompt(SNAPSHOT_TEXT).endsWith(SNAPSHOT_TEXT));
+  });
+  await test("C2 超长目录包含标题在内不超过 600 字符，保留全部分组入口和短 ID", () => {
+    const groups = ["memory", "taste", "project", "说明", "profile"];
+    const ids = ["#d60ecd", "#501a67", "#8854db", "#6c725c", "#57bbc2"];
+    const rows = groups.map((group, i) => `[${group}] ${"很长的标题".repeat(80)} · 例：「压缩怎么配置？」 · ${"超长关键词".repeat(120)}｜短词 · ${ids[i]}`);
+    const result = formatMemoryIndexPrompt(["[额外] " + "额外说明".repeat(300), ...rows].join("\n"));
+    assert.ok(result.startsWith("[记忆目录]\n"));
+    assert.ok(result.length <= 600, `目录注入共 ${result.length} 字`);
+    assert.equal(result.split("\n").length, 7);
+    assert.match(result, /pa-context/);
+    assert.match(result, /「压缩怎么配置？」/);
+    for (const [i, group] of groups.entries()) {
+      const line = result.split("\n").find(line => line.startsWith(`[${group}] `));
+      assert.ok(line?.endsWith(ids[i]), `${group} 的短 ID 要保留在同一行`);
+      if (group !== "说明") assert.ok(line.includes(`recall(kind=${group})`));
+    }
+  });
   clearTimeout(watchdog);
   console.log(`\n${passed}/${passed + failures.length} 通过` + (failures.length ? `，失败：${failures.join("、")}` : ""));
   fs.rmSync(root, { recursive: true, force: true });

@@ -60,6 +60,7 @@ const INDEX_TITLE_PROPS = ["名称", "清单"] as const;
 const INDEX_GROUP_PROP = "分组";
 const INDEX_CONTENT_PROP = "内容";
 const INDEX_KEYWORDS_PROP = "关键词";
+export const INDEX_BODY_HEADING = "当前记忆清单（自动同步）";
 /** 关键词拼接用的分隔符：与索引表现有写法一致 */
 const KEYWORD_SEPARATOR = "｜";
 /** 分类 → 目录行里那句中文说法（行内已有说法时以行内为准，不覆盖人手写的文案）。 */
@@ -604,8 +605,11 @@ function shortIdOf(pageId: string): string {
   return hex.length >= 6 ? hex.slice(-6) : "";
 }
 
-/** 目录行末尾的短 id（可带 #）或完整 pageId → 命中的条目；不区分大小写。 */
+/** 先匹配 Memory 条目 ID，再尝试页面短 ID 或完整 pageId。 */
 function findById(entries: Entry[], raw: string): Entry | undefined {
+  const entryId = raw.trim().toLowerCase();
+  const exact = entries.find((entry) => entry.id.toLowerCase() === entryId);
+  if (exact) return exact;
   const cleaned = normalizeId(raw);
   if (cleaned.length < 6) return undefined;
   return entries.find((e) => String(e.pageId ?? "").replace(/-/g, "").toLowerCase().endsWith(cleaned));
@@ -731,12 +735,12 @@ export interface IndexRowText {
  * 按分类重算目录行文本（与索引表现有格式一致）：
  *   名称：`memory 21 · 事实与配置`（`·` 后的说法沿用行内现有说法）
  *   内容：`21 条事实与配置，逐条见页面正文`（只换开头的条数，该列自己的说法/说明原样保留）
- *   关键词：`coding｜委派｜…`
+ *   关键词：保留目录里的主题词；单条记忆的完整关键词仍留在 Memory 库。
  */
 export function buildIndexRowText(
   kind: Kind,
-  summary: { count: number; keywords: string },
-  current: { title: string; content: string },
+  summary: { count: number },
+  current: { title: string; content: string; keywords: string },
 ): IndexRowText {
   const label = labelOf(current.title, kind);
   const counted = /^(\d+)\s*条([^，,]*)([，,][\s\S]*)?$/.exec(current.content);
@@ -746,7 +750,7 @@ export function buildIndexRowText(
   return {
     title: `${kind} ${summary.count} · ${label}`,
     content,
-    keywords: summary.keywords,
+    keywords: current.keywords,
   };
 }
 
@@ -770,14 +774,14 @@ async function findIndexRowsByGroup(group: string): Promise<IndexRow[]> {
 }
 
 /**
- * 把「记忆目录」里该分类那一行重算成真实条数/关键词，变了才 PATCH。
+ * 更新「记忆目录」里的条数，保留目录文案和手写关键词。
  *
  * 定位只认「分组」精确匹配且恰好一行；匹配不到（或多行）只 log，绝不新建行、绝不改别的行。
  * 0 条的分类跳过不写（不把行清空）；文本没变就不 PATCH（幂等）。
  */
-export async function syncIndexRow(kind: Kind): Promise<"skipped" | "unchanged" | "patched"> {
+export async function syncIndexRow(kind: Kind, includeEmpty = false): Promise<"skipped" | "unchanged" | "patched"> {
   const summary = summarizeByKind(await listActive()).find((item) => item.kind === kind);
-  if (!summary) {
+  if (!summary && !includeEmpty) {
     logLine(`记忆目录行同步跳过：${kind} 当前 0 条 active（不清空行）`);
     return "skipped";
   }
@@ -787,9 +791,10 @@ export async function syncIndexRow(kind: Kind): Promise<"skipped" | "unchanged" 
     return "skipped";
   }
   const row = rows[0];
-  const next = buildIndexRowText(kind, summary, row);
+  const count = summary?.count ?? 0;
+  const next = buildIndexRowText(kind, { count }, row);
   if (next.title === row.title && next.content === row.content && next.keywords === row.keywords) {
-    logLine(`记忆目录行同步：${kind} 未变化（${summary.count} 条），不写入`);
+    logLine(`记忆目录行同步：${kind} 未变化（${count} 条），不写入`);
     return "unchanged";
   }
   // 原值先落日志：要回滚就把这三段贴回索引表那一行。
@@ -799,13 +804,12 @@ export async function syncIndexRow(kind: Kind): Promise<"skipped" | "unchanged" 
   );
   await call("PATCH", `/pages/${row.pageId}`, {
     properties: {
-      [row.titleProp]: { title: [{ type: "text", text: { content: next.title } }] },
-      [INDEX_CONTENT_PROP]: { rich_text: [{ type: "text", text: { content: next.content } }] },
-      [INDEX_KEYWORDS_PROP]: { rich_text: [{ type: "text", text: { content: next.keywords } }] },
+      ...(next.title !== row.title ? { [row.titleProp]: { title: [{ type: "text", text: { content: next.title } }] } } : {}),
+      ...(next.content !== row.content ? { [INDEX_CONTENT_PROP]: { rich_text: [{ type: "text", text: { content: next.content } }] } } : {}),
     },
   });
   logLine(
-    `记忆目录行同步：${kind} 已更新（${summary.count} 条）${row.titleProp}=「${next.title}」` +
+    `记忆目录行同步：${kind} 已更新（${count} 条）${row.titleProp}=「${next.title}」` +
       `${INDEX_CONTENT_PROP}=「${next.content}」${INDEX_KEYWORDS_PROP}=「${next.keywords}」`,
   );
   // 主进程缓存里还是旧目录：touch 一下让它下一轮重拉。
@@ -849,6 +853,28 @@ async function bodySection(pageId: string): Promise<string> {
   }
 }
 
+async function indexBodySection(pageId: string, query: string): Promise<string> {
+  const lines: string[] = [];
+  let cursor: string | undefined;
+  do {
+    const page: { results?: Array<{ paragraph?: { rich_text?: unknown } }>; next_cursor?: string } = await call(
+      "GET", `/blocks/${pageId}/children?page_size=100${cursor ? `&start_cursor=${encodeURIComponent(cursor)}` : ""}`,
+    );
+    for (const block of page.results ?? []) {
+      const body = plain(block.paragraph?.rich_text);
+      if (body.startsWith(`${INDEX_BODY_HEADING}\n`)) lines.push(...body.trimEnd().split("\n").slice(1));
+    }
+    cursor = page.next_cursor ?? undefined;
+  } while (cursor);
+  if (lines.length === 0) return "这组还没有同步清单。可用 recall(kind=分组) 查询当前条目。";
+  if (!query) return lines.slice(0, 20).join("\n") + (lines.length > 20 ? `\n（共 ${lines.length} 条。可加 query 查具体主题。）` : "");
+  const scores = rankByQuery(query, lines);
+  const hits = lines.map((line, i) => ({ line, score: scores[i] ?? 0 }))
+    .filter(({ line, score }) => line.toLowerCase().includes(query.toLowerCase()) || score >= 0.25)
+    .sort((a, b) => b.score - a.score).slice(0, 10);
+  return hits.map(({ line }) => line).join("\n") || "清单里未找到候选。可用 recall(kind=分组, query=关键词) 直接查 Memory 库。";
+}
+
 const SCHEMA_REMEMBER = {
   type: "object",
   properties: {
@@ -884,9 +910,9 @@ const SCHEMA_RECALL = {
     id: {
       type: "string",
       description:
-        "可选：记忆目录行末尾的短 id（如 #3fa1b2）或完整 pageId；给了就直接取回那一条的属性和页面正文，优先于 query",
+        "可选：Memory 条目 ID、目录行末尾的短 id（如 #3fa1b2）或完整 pageId；优先于 query",
     },
-    query: { type: "string", description: "可选：检索关键词，不填则列出全部" },
+    query: { type: "string", description: "可选：检索关键词；与目录短 id 同用时筛该页的目录清单" },
     kind: { type: "string", enum: KINDS, description: "可选：只查某一类" },
     source: {
       type: "string",
@@ -1030,7 +1056,8 @@ export default function memoryToolsExtension(pi: ExtensionAPI) {
     promptSnippet: "recall: search Notion long-term memory",
     promptGuidelines: [
       "胡同学问\"你记得我什么\"\"我让你记过什么\"时调用；需要确认某个久远事实时也可以主动查。",
-      "注入到对话里的记忆目录每行末尾有 #短id；要某一条的原文时，用 id:\"#xxxxxx\" 精确取回（比 query 更准，会附页面正文）。",
+      "用目录行的 #短id 和 query 查该页的清单及关键词；命中后再用候选条目 ID 读取当前 Memory 原文。",
+      "用户问 Memory 里记了什么时，按类别调用 recall（只传 kind），根据当前条目归纳主题。",
       "默认查 Notion；注入到对话里的只是相关的一部分，怀疑有没显示的条目时先用它检索，不要直接说\"不记得\"。",
       "只有 Notion 里找不到、且胡同学问的是 2026-10-22 之前的旧事时，才传 source=archive 查本地归档。",
     ],
@@ -1070,7 +1097,7 @@ export default function memoryToolsExtension(pi: ExtensionAPI) {
               `pageId：${row.pageId}（短 id #${shortIdOf(row.pageId)}）`,
             ].filter(Boolean);
             return text(
-              `这是记忆目录的一行（不是单条记忆，正文里列出该组条目）：\n${meta.join("\n")}\n${await bodySection(row.pageId)}`,
+              `这是记忆目录。下面是定时同步的候选清单，核对原文时用候选条目 ID 调用 recall。\n${meta.join("\n")}\n${await indexBodySection(row.pageId, query)}`,
             );
           }
           return text(`没有找到 id=${rawId} 的记忆条目或目录行（记忆库 active ${all.length} 条）。可以不带 id 再 recall 一次。`);
