@@ -6,7 +6,7 @@ import { loadConfig } from "./config.ts";
 import { captureChildOutput } from "./child-output.ts";
 import { PiRunner, type PiEvent } from "./runner.ts";
 import { MemoryStore } from "./memory.ts";
-import { NotionMemory, NotionMemoryCache } from "./notion-memory.ts";
+import { formatMemoryIndexPrompt, NotionMemory, NotionMemoryCache } from "./notion-memory.ts";
 import { ChatStore, type ChatMessage, type ChatMeta } from "./store.ts";
 import { ingestUploads } from "./uploads.ts";
 import { GuiServer } from "./server.ts";
@@ -520,17 +520,16 @@ async function handleRequest(request: ConversationRequest): Promise<Conversation
     let memorySource = "Notion 权威";
     try {
       if (notionCache && notionMemory) {
+        memoryIndex = formatMemoryIndexPrompt(await notionMemory.indexText());
         const loaded = await notionCache.load();
-        memoryIndex = await notionMemory.indexText();
         const sel = notionMemory.select(loaded.entries, request.text, {
           maxInjectChars: config.memory?.maxInjectChars,
           minRelevanceScore: config.memory?.minRelevanceScore,
-          indexText: memoryIndex,
         });
         memoryLines = sel.lines;
         memoryTotal = sel.total;
         memorySource = loaded.label;
-        log(`[memory] ${loaded.label} 注入 ${memoryLines.length}/${memoryTotal} 条，目录 ${sel.index.length} 字${loaded.stale ? "（stale，本轮刷新失败）" : ""}`);
+        log(`[memory] ${loaded.label} 注入 ${memoryLines.length}/${memoryTotal} 条，目录段 ${memoryIndex.length} 字${loaded.stale ? "（stale，本轮刷新失败）" : ""}`);
       } else {
         const sel = memory.select(userId, request.text);
         memoryLines = sel.lines.map((line) => `- [archive] ${line.replace(/^- /, "")}`);
@@ -546,7 +545,7 @@ async function handleRequest(request: ConversationRequest): Promise<Conversation
     }
     const background: string[] = [];
     if (summary) background.push(`[此前对话摘要（更早内容已压缩，供参考）]\n${summary}`);
-    if (memoryIndex) background.push(`[记忆目录（索引，不是记忆条目）]\n下面是长期记忆的目录索引，只用于判断"有没有相关记忆、要不要 recall"；它不是记忆条目，不要当事实本身引用，需要原文时用 recall。\n${memoryIndex}`);
+    if (memoryIndex) background.push(memoryIndex);
     if (memoryLines.length) background.push(`[系统背景——长期记忆，来自 ${memorySource}，active ${memoryTotal} 条；仅在相关时参考]\n${memoryLines.join("\n")}`);
     const allJobs = delegations.list();
     const relevantJobs = selectBackgroundJobs(allJobs, request.text).map(jobView);

@@ -12,7 +12,7 @@ import { rankByQuery } from "./memory.ts";
  * workspace/.pi/extensions/memory-tools.ts 直接调 Notion API 完成。
  *
  * 另外读一个独立的「记忆目录」索引表（data source，不是记忆条目）：它的行单独注入，
- * 不参与相关度打分，也不算进条数/字数预算。
+ * 不参与相关度打分，注入时有单独的字符预算。
  */
 
 export type MemoryKind = "memory" | "taste" | "profile" | "project" | "context";
@@ -31,6 +31,62 @@ const INDEX_TITLE_PROPS = ["名称", "清单"] as const;
 const INDEX_GROUP_PROP = "分组";
 const INDEX_CONTENT_PROP = "内容";
 const INDEX_KEYWORDS_PROP = "关键词";
+const MAX_INDEX_PROMPT_CHARS = 600;
+const INDEX_PROMPT_HEADER = "[记忆目录]\n已带的记忆够用就直接用。细查用 recall(id=目录短ID, query=关键词)，以查到的原文为准。";
+const INDEX_ROUTES = new Map<string, string>([
+  ["memory", "事实和配置 → recall(kind=memory)"],
+  ["taste", "回答和做事偏好 → recall(kind=taste)"],
+  ["project", "项目决定和约定 → recall(kind=project)"],
+  ["profile", "PA 常驻规则 → recall(kind=profile)"],
+  ["context", "短期记忆 → recall(kind=context)"],
+  ["说明", "记忆概览 → 按类别 recall；近期进度和待办 → pa-context"],
+]);
+
+/** 只限制本轮注入，实时目录和快照沿用同一格式。 */
+export function formatMemoryIndexPrompt(indexText: string): string {
+  const source = indexText.trim();
+  if (!source) return "";
+  const full = `${INDEX_PROMPT_HEADER}\n${source}`;
+  if (full.length <= MAX_INDEX_PROMPT_CHARS) return full;
+
+  const rows = source.split(/\r?\n/).filter((line) => line.trim());
+  const compactRows = [];
+  const extraRows = [];
+  const seen = new Set<string>();
+  for (const line of rows) {
+    const group = /^\[([^\]]+)\]/.exec(line)?.[1] ?? "";
+    const route = INDEX_ROUTES.get(group);
+    if (!route || seen.has(group)) {
+      extraRows.push(line);
+      continue;
+    }
+    seen.add(group);
+    const id = / · (#[a-f\d]{6})\s*$/i.exec(line)?.[1] ?? "";
+    const examples = Array.from(line.matchAll(/「[^」\r\n]+」/g), (match) => match[0]);
+    const fields = line.split(" · ");
+    const keywords = (fields.at(id ? -2 : -1) ?? "").split("｜");
+    compactRows.push({ label: `[${group}] ${route}`, id, details: [...examples, ...keywords] });
+  }
+
+  // 先给每组预留完整用途、检索入口和 ID，再用余量保留完整的示例或主题词。
+  const render = (label: string, id: string) => id ? `${label} · ${id}` : label;
+  const minimum = compactRows.reduce((size, { label, id }) => size + 1 + render(label, id).length, INDEX_PROMPT_HEADER.length);
+  const allowance = Math.max(0, Math.floor((MAX_INDEX_PROMPT_CHARS - minimum) / Math.max(1, compactRows.length)));
+  let prompt = INDEX_PROMPT_HEADER;
+  for (const { label, id, details } of compactRows) {
+    let suffix = "";
+    for (const value of new Set(details)) {
+      const detail = value.trim();
+      if (detail && suffix.length + detail.length + 3 <= allowance) suffix += ` · ${detail}`;
+    }
+    const line = render(label + suffix, id);
+    if (prompt.length + 1 + line.length <= MAX_INDEX_PROMPT_CHARS) prompt += `\n${line}`;
+  }
+  for (const line of extraRows) {
+    if (prompt.length + 1 + line.length <= MAX_INDEX_PROMPT_CHARS) prompt += `\n${line}`;
+  }
+  return prompt === INDEX_PROMPT_HEADER ? "" : prompt;
+}
 
 export interface NotionMemoryEntry {
   pageId: string;

@@ -1,11 +1,10 @@
 /**
- * 「记忆目录」索引行真机核对：只读统计 + dry-run，`--apply [分类]` 才 PATCH（最多一次）。
+ * 「记忆目录」真机核对：默认只读；--apply <分类> 或 --apply-all 同步属性及正文索引。
  *
  * 步骤：
- *  1) 真机 query Memory 库，统计各分类 active 条数与关键词（复用 memory-tools 的 summarizeByKind）；
- *  2) 用同一套 UI 文案规则（memory-tools 的 buildIndexRowText）重算每个分类那一行应有的文本；
- *  3) 与索引表现有行逐项比对（名称/内容/关键词），相同就写「幂等、本轮未写入」；
- *  4) --apply <分类>：走真实 production 路径 syncIndexRow（先打印原值，只写这一行）。
+ *  1) 查询 Memory 库的当前条目，生成每个分类的链接索引；
+ *  2) 对比目录页属性及自动同步的正文，保留其他正文；
+ *  3) 写入模式下只更新有差异的分类，并回读正文确认。
  *
  * 凭据与 id 全部来自运行时：NOTION_TOKEN 优先，其次 ~/.pi/agent/auth.json 的 notion.key；
  * Memory data source 取 NOTION_MEMORY_DS / config.json notion.dataSourceId；
@@ -63,17 +62,19 @@ if (!MEMORY_DS) {
 // memory-tools 在模块加载时读环境变量：先注入，再 import
 process.env.NOTION_TOKEN = TOKEN;
 process.env.NOTION_MEMORY_DS = MEMORY_DS;
+process.env.NOTION_INDEX_DS = INDEX_DS;
 process.env.PI_USER_ID = process.env.PI_USER_ID ?? "livecheck";
 
 const applyIndex = process.argv.indexOf("--apply");
 const applyKind = applyIndex >= 0 ? String(process.argv[applyIndex + 1] ?? "").trim() : "";
+const applyAll = process.argv.includes("--apply-all");
 if (applyIndex >= 0 && (!applyKind || applyKind.startsWith("--"))) {
   console.error("FAIL --apply 必须跟一个分类名（memory/taste/project/profile/context）");
   process.exit(1);
 }
 
 async function call(method, apiPath, body) {
-  const res = await fetch(NOTION_API + apiPath, {
+  const init = {
     method,
     headers: {
       Authorization: `Bearer ${TOKEN}`,
@@ -81,7 +82,14 @@ async function call(method, apiPath, body) {
       "Content-Type": "application/json",
     },
     body: body ? JSON.stringify(body) : undefined,
-  });
+  };
+  let res = await fetch(NOTION_API + apiPath, { ...init, signal: AbortSignal.timeout(15000) });
+  for (let retry = 0; res.status === 429 && retry < 2; retry++) {
+    const wait = Math.min(10, Math.max(1, Number(res.headers.get("retry-after")) || 1));
+    await res.body?.cancel();
+    await new Promise(resolve => setTimeout(resolve, wait * 1000));
+    res = await fetch(NOTION_API + apiPath, { ...init, signal: AbortSignal.timeout(15000) });
+  }
   const json = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(`${method} ${apiPath} → ${res.status} ${json.message ?? ""}`.trim());
   return json;
@@ -122,6 +130,7 @@ function toEntry(row) {
     pageId: row.id,
     id: textProp(props["ID"]) || row.id,
     text: textProp(props["内容"]) || textProp(props["名称"]),
+    title: textProp(props["名称"]) || textProp(props["内容"]).slice(0, 48),
     kind: selectProp(props["类型"]) || "memory",
     status: selectProp(props["状态"]) || "active",
     keywords: textProp(props["关键词"]).trim() || undefined,
@@ -141,90 +150,100 @@ function toIndexRow(row) {
   };
 }
 
+async function indexParagraphs(pageId, heading) {
+  const blocks = [];
+  let cursor;
+  do {
+    const page = await call("GET", `/blocks/${pageId}/children?page_size=100${cursor ? "&start_cursor=" + encodeURIComponent(cursor) : ""}`);
+    blocks.push(...page.results.filter(block => block.type === "paragraph" && plain(block.paragraph.rich_text).startsWith(heading + "\n")));
+    cursor = page.next_cursor;
+  } while (cursor);
+  return blocks;
+}
+
+function desiredParagraphs(entries, heading) {
+  const rich = (content, url) => ({ type: "text", text: { content, ...(url ? { link: { url } } : {}) } });
+  const rows = entries.map(entry => {
+    const title = entry.title.replace(/\s+/g, " ").trim();
+    const tags = (entry.keywords ?? "").split(/[｜,，/、]/).map(word => word.trim().replace(/\s+/g, " ")).filter(Boolean).slice(0, 5);
+    const label = [title, tags.join("、"), `ID ${entry.id}`].filter(Boolean).join(" · ");
+    return rich(`• ${label}\n`, `https://www.notion.so/${entry.pageId.replace(/-/g, "")}`);
+  });
+  if (rows.length === 0) rows.push(rich("当前没有有效记忆。"));
+  const paragraphs = [];
+  for (let start = 0; start < rows.length; start += 40) {
+    paragraphs.push([rich(heading + "\n"), ...rows.slice(start, start + 40)]);
+  }
+  return paragraphs;
+}
+
+function sameParagraph(previous, expected) {
+  const fields = list => list.map(item => [item.text?.content, item.text?.link?.url ?? null]);
+  return JSON.stringify(fields(previous)) === JSON.stringify(fields(expected));
+}
+
+async function syncParagraphs(pageId, existing, desired) {
+  for (let i = 0; i < Math.min(existing.length, desired.length); i++) {
+    if (sameParagraph(existing[i].paragraph.rich_text, desired[i])) continue;
+    await call("PATCH", `/blocks/${existing[i].id}`, { paragraph: { rich_text: desired[i] } });
+  }
+  const newParagraphs = desired.slice(existing.length);
+  for (let i = 0; i < newParagraphs.length; i += 100) {
+    await call("PATCH", `/blocks/${pageId}/children`, {
+      children: newParagraphs.slice(i, i + 100).map(rich_text => ({ type: "paragraph", paragraph: { rich_text } })),
+    });
+  }
+  for (const obsolete of existing.slice(desired.length)) {
+    await call("PATCH", `/blocks/${obsolete.id}`, { in_trash: true });
+  }
+}
+
 async function main() {
   const tools = await import(pathToFileURL(path.join(REPO_ROOT, "workspace/.pi/extensions/memory-tools.ts")).href);
-  const { summarizeByKind, buildIndexRowText } = tools;
+  const { buildIndexRowText, INDEX_BODY_HEADING } = tools;
+  const [memoryRows, directoryRows] = await Promise.all([queryAll(MEMORY_DS), queryAll(INDEX_DS)]);
+  const entries = memoryRows.map(toEntry).filter(entry => entry.status !== "archived" && entry.text);
+  const indexRows = directoryRows.map(toIndexRow);
+  const kinds = ["memory", "taste", "project", "profile", "context"];
+  const mode = applyAll ? "APPLY（全部有差异的分类）" : applyKind ? `APPLY（${applyKind}）` : "dry-run（只读）";
+  console.log(`记忆目录 ${mode}，Memory 共 ${entries.length} 条 active`);
 
-  console.log(`Memory data source：${MEMORY_DS}`);
-  console.log(`索引表 data source：${INDEX_DS}`);
-  console.log(`模式：${applyKind ? `APPLY（只写 ${applyKind} 这一行）` : "dry-run（只读）"}\n`);
-
-  const memoryRows = await queryAll(MEMORY_DS);
-  const indexRows = (await queryAll(INDEX_DS)).map(toIndexRow);
-  const entries = memoryRows.map(toEntry);
-  const summaries = summarizeByKind(entries);
-  const activeTotal = entries.filter((e) => e.status !== "archived").length;
-
-  console.log(`【真机 Memory 库】共 ${memoryRows.length} 行，active ${activeTotal} 条`);
-  for (const s of summaries) console.log(`  ${s.kind}: ${s.count} 条`);
-  const emptyKinds = ["memory", "taste", "project", "profile", "context"].filter(
-    (kind) => !summaries.some((s) => s.kind === kind),
-  );
-  if (emptyKinds.length) console.log(`  0 条的分类（跳过不写）：${emptyKinds.join("、")}`);
-  console.log("");
-
-  console.log(`【索引表】共 ${indexRows.length} 行`);
-  for (const row of indexRows) console.log(`  分组=${row.group || "(空)"} pageId=${row.pageId}`);
-  console.log("");
-
-  const diffs = [];
-  let identical = 0;
-  let skipped = 0;
-  for (const summary of summaries) {
-    const matches = indexRows.filter((row) => row.group === summary.kind);
+  const plans = [];
+  for (const kind of kinds) {
+    const matches = indexRows.filter(row => row.group === kind);
+    const group = entries.filter(entry => entry.kind === kind).sort((a, b) => a.pageId.localeCompare(b.pageId));
     if (matches.length !== 1) {
-      skipped++;
-      console.log(`SKIP ${summary.kind}：分组精确匹配到 ${matches.length} 行（要求恰好 1 行）→ 只 log 不写`);
+      if (group.length || matches.length) console.log(`SKIP ${kind}：目录分组匹配到 ${matches.length} 行，需要恰好一行。`);
       continue;
     }
     const row = matches[0];
-    const next = buildIndexRowText(summary.kind, summary, row);
-    const fields = [
-      ["名称", row.title, next.title],
-      ["内容", row.content, next.content],
-      ["关键词", row.keywords, next.keywords],
-    ];
-    const changed = fields.filter(([, before, after]) => before !== after);
-    console.log(`== ${summary.kind}（真实 ${summary.count} 条 active）`);
-    if (changed.length === 0) {
-      identical++;
-      console.log("   三项都一致 → 幂等、本轮未写入");
-      console.log(`   ${row.title} · ${row.content} · ${row.keywords}`);
-      continue;
-    }
-    diffs.push({ kind: summary.kind, row, next });
-    for (const [name, before, after] of fields) {
-      if (before === after) {
-        console.log(`   ${name}：一致（${before || "(空)"}）`);
-      } else {
-        console.log(`   ${name}：`);
-        console.log(`     现有：${before || "(空)"}`);
-        console.log(`     重算：${after || "(空)"}`);
-      }
-    }
+    const next = buildIndexRowText(kind, { count: group.length }, row);
+    const blocks = await indexParagraphs(row.pageId, INDEX_BODY_HEADING);
+    const paragraphs = desiredParagraphs(group, INDEX_BODY_HEADING);
+    const fieldsChanged = next.title !== row.title || next.content !== row.content;
+    const bodyChanged = blocks.length !== paragraphs.length || blocks.some((block, i) => !sameParagraph(block.paragraph.rich_text, paragraphs[i]));
+    if (fieldsChanged || bodyChanged) plans.push({ kind, row, next, blocks, paragraphs, fieldsChanged, bodyChanged });
+    console.log(`${kind} · ${group.length} 条 · ${fieldsChanged ? "属性待同步" : "属性一致"} · ${bodyChanged ? "正文待同步" : "正文一致"}`);
   }
 
-  console.log(`\n合计：${summaries.length} 个非空分类，一致 ${identical} 个，待更新 ${diffs.length} 个，跳过 ${skipped} 个`);
-  if (diffs.length === 0) {
-    console.log("结论：重算结果与现有行文本完全相同 → 幂等、本轮未写入");
+  if (!applyKind && !applyAll) {
+    console.log(plans.length ? `待更新分类：${plans.map(plan => plan.kind).join("、")}（--apply-all 写入）` : "全部一致，本轮未写入。");
     return;
   }
-  if (!applyKind) {
-    console.log("结论：dry-run 不写入（--apply <分类> 才会 PATCH，且只写一行）");
-    return;
+  const selected = plans.filter(plan => applyAll || plan.kind === applyKind);
+  if (!selected.length) console.log("没有待更新差异，本轮未写入。");
+  for (const plan of selected) {
+    if (plan.bodyChanged) await syncParagraphs(plan.row.pageId, plan.blocks, plan.paragraphs);
+    if (plan.fieldsChanged && await tools.syncIndexRow(plan.kind, true) === "skipped") {
+      throw new Error(`${plan.kind} 属性同步被跳过，请重新对账。`);
+    }
+    const verified = await indexParagraphs(plan.row.pageId, INDEX_BODY_HEADING);
+    if (verified.length !== plan.paragraphs.length ||
+        verified.some((block, i) => !sameParagraph(block.paragraph.rich_text, plan.paragraphs[i]))) {
+      throw new Error(`${plan.kind} 正文回读与预期不一致。`);
+    }
+    console.log(`${plan.kind} 已同步并回读验证（${verified.length} 段正文）。`);
   }
-  const target = diffs.find((item) => item.kind === applyKind);
-  if (!target) {
-    console.log(`结论：${applyKind} 没有待更新差异（可能已一致），本轮未写入`);
-    return;
-  }
-  console.log(`\nAPPLY：PATCH ${target.kind} 行 pageId=${target.row.pageId}`);
-  console.log(`原值（回滚用）：${target.row.titleProp}=「${target.row.title}」内容=「${target.row.content}」关键词=「${target.row.keywords}」`);
-  const result = await tools.syncIndexRow(target.kind);
-  console.log(`production 路径 syncIndexRow("${target.kind}") 返回：${result}`);
-  const after = (await queryAll(INDEX_DS)).map(toIndexRow).find((row) => row.pageId === target.row.pageId);
-  console.log(`写后回读：分组=${after?.group} 名称=「${after?.title}」内容=「${after?.content}」关键词=「${after?.keywords}」`);
-  console.log(`与重算结果一致：${after?.title === target.next.title && after?.content === target.next.content && after?.keywords === target.next.keywords}`);
 }
 
 /**
