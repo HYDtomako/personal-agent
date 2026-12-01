@@ -9,6 +9,7 @@
   },
   "delegations": {
     "mode": "direct",
+    "defaultWorker": "codex",
     "timeoutMs": 3600000,
     "maxTimeoutMs": 14400000,
     "idleWarningMs": 900000,

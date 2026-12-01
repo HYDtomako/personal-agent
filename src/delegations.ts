@@ -94,6 +94,7 @@ export interface DelegationManagerOptions {
   };
   /** 默认 worktree（兼容旧测试/旧配置）；生产入口显式传 direct。 */
   deliveryMode?: "direct" | "worktree";
+  defaultWorker?: string;
   maxConcurrent?: number;
   timeoutMs?: number;
   maxTimeoutMs?: number;
@@ -187,6 +188,7 @@ export class DelegationManager {
   private readonly adapter: HerdrAdapterLike;
   private readonly delivery?: DelegationManagerOptions["delivery"];
   private readonly deliveryMode: "direct" | "worktree";
+  private readonly defaultWorker: string;
   private readonly maxConcurrent: number;
   private readonly timeoutMs: number;
   private readonly maxTimeoutMs: number;
@@ -219,7 +221,8 @@ export class DelegationManager {
     this.adapter = opts.adapter ?? new HerdrAdapter();
     this.delivery = opts.delivery;
     this.deliveryMode = opts.deliveryMode ?? "worktree";
-    this.maxConcurrent = positive(opts.maxConcurrent, 2, "maxConcurrent");
+    this.defaultWorker = opts.defaultWorker?.trim().toLowerCase() || "kimi";
+    this.maxConcurrent = opts.maxConcurrent === 0 ? Infinity : positive(opts.maxConcurrent, 2, "maxConcurrent");
     this.maxTimeoutMs = Math.min(4 * HOUR, positive(opts.maxTimeoutMs, 4 * HOUR, "maxTimeoutMs"));
     this.timeoutMs = Math.min(this.maxTimeoutMs, positive(opts.timeoutMs, HOUR, "timeoutMs"));
     this.idleWarningMs = positive(opts.idleWarningMs, 15 * 60_000, "idleWarningMs");
@@ -256,7 +259,7 @@ export class DelegationManager {
     const task = input.task?.trim();
     if (!task || task.length > 100_000) throw new Error("task 必须是 1 至 100000 字符的任务描述");
     const location = canonical(input.cwd);
-    const worker = (input.worker?.trim() || "kimi").toLowerCase();
+    const worker = (input.worker?.trim() || this.defaultWorker).toLowerCase();
     if (!/^[a-z0-9][a-z0-9_-]{0,39}$/.test(worker)) throw new Error("worker 名称无效");
     const requestedName = input.name?.trim() || undefined;
     if (requestedName && !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(requestedName)) throw new Error("name 只允许 1 至 64 位字母、数字、连字符或下划线");
@@ -286,10 +289,10 @@ export class DelegationManager {
       ...(direct ? { direct: true, executionCwd: location.cwd } : { deliveryManaged: true, deliveryAttempt: 0 }),
       source: copy(context.source), ...(requestId === undefined ? {} : { requestId }),
       status: "queued", generation: 1, liveness: "unknown", timeoutMs, createdAt: iso(this.now()),
-      reportPath: path.join(this.resultsDir, `${id}.json`), lastOutput: "",
+      reportPath: this.reportPath(id, worker), lastOutput: "",
       message: direct ? "已持久化排队；CA 将直接在原项目修改，不创建隔离树。" : "已持久化排队；后台派发，不等待 CA 执行。",
     };
-    mkdirSync(this.resultsDir, { recursive: true });
+    mkdirSync(path.dirname(job.reportPath), { recursive: true });
     this.commit(job);
     this.trace(job, "created", { status: job.status, direct: Boolean(job.direct), worker: job.worker });
     this.kick();
@@ -297,6 +300,11 @@ export class DelegationManager {
   }
 
   list(): DelegationJob[] { return copy([...this.jobs.values()]); }
+
+  private reportPath(id: string, worker: string): string {
+    // Codex's sandbox grants writes by directory. Give each new Codex task its own report directory.
+    return worker === "codex" ? path.join(this.resultsDir, id, "result.json") : path.join(this.resultsDir, `${id}.json`);
+  }
   get(target: string): DelegationJob | undefined {
     const job = this.find(target);
     return job ? copy(job) : undefined;
@@ -470,7 +478,9 @@ export class DelegationManager {
         if (job.deliveryAttempt !== undefined && (!Number.isSafeInteger(job.deliveryAttempt) || job.deliveryAttempt < 0)) throw new Error("任务 deliveryAttempt 无效");
         if (job.projectIdentity) this.validateProjectIdentity(job.projectIdentity, job.cwd);
         if (job.deliveryManaged && (!job.projectIdentity || job.projectKey !== job.projectIdentity.projectKey)) throw new Error("文件准备任务缺少匹配的持久项目身份");
-        if (path.resolve(job.reportPath) !== path.join(this.resultsDir, `${job.id}.json`)) throw new Error("任务报告路径不属于配置的 resultsDir");
+        const reportPath = path.resolve(job.reportPath);
+        const legacyReportPath = path.join(this.resultsDir, `${job.id}.json`);
+        if (reportPath !== this.reportPath(job.id, job.worker) && reportPath !== legacyReportPath) throw new Error("任务报告路径不属于配置的 resultsDir");
         for (const key of ["workspaceId", "paneId", "requestId", "requestedName"]) {
           if ((job as any)[key] !== undefined && typeof (job as any)[key] !== "string") throw new Error(`任务 ${key} 无效`);
         }
@@ -683,6 +693,14 @@ export class DelegationManager {
     try {
       let job = this.live(id, epoch);
       if (!job) return;
+      if (job.worker === "codex") {
+        const reportPath = this.reportPath(id, job.worker);
+        if (path.resolve(job.reportPath) !== reportPath) {
+          // Old queued jobs shared a report directory. Migrate before starting a new sandbox.
+          mkdirSync(path.dirname(reportPath), { recursive: true });
+          job = this.update(id, { reportPath });
+        }
+      }
       if (job.deliveryManaged) {
         if (!this.delivery) throw new Error("此任务需要文件准备器；未配置 delivery，拒绝回退到原目录执行");
         // Journal the stable delivery ID before preparation can fail, be cancelled, or stop.
@@ -718,7 +736,10 @@ export class DelegationManager {
         return;
       }
       this.update(id, { launchPhase: "starting_agent" });
-      await this.adapter.startAgent({ name: job.name, worker: job.worker, paneId: workspace.paneId, cwd: executionCwd });
+      await this.adapter.startAgent({
+        name: job.name, worker: job.worker, paneId: workspace.paneId, cwd: executionCwd,
+        ...(job.worker === "codex" ? { reportDir: path.dirname(job.reportPath) } : {}),
+      });
       job = this.live(id, epoch);
       if (!job) return;
       const agents = await this.adapter.listAgents();
@@ -765,7 +786,10 @@ export class DelegationManager {
     const delivery = job.direct
       ? `PA 会在原目录独立验收；改动已经生效，不要再报告“等待 PA 回写”。\n`
       : !job.deliveryManaged ? "" : `不要自行 commit/push/stash/reset/merge 或删除工作树；PA 会独立验收、回写原项目、目标复验并清理磁盘工作树。herdr 终端关闭不等同于磁盘工作树清理。\n`;
-    return `${job.task}\n\n${files}${delivery}[后台任务结果报告约定]\n任务 ID：${job.id}\n` +
+    const windowsPaths = process.platform === "win32" && job.worker === "codex"
+      ? `在 PowerShell 中调用 .NET 文件 API 时，使用执行目录里的绝对路径，避免进程当前目录与 PowerShell 所在目录不一致。\n`
+      : "";
+    return `${job.task}\n\n${files}${windowsPaths}${delivery}[后台任务结果报告约定]\n任务 ID：${job.id}\n` +
       `最后一步将 UTF-8 JSON 写入此绝对路径（可先写临时文件再原子重命名）：${job.reportPath}\n` +
       `格式：${JSON.stringify({ jobId: job.id, generation: job.generation, status: "completed", summary: "本轮实际结果与未完成项", tests: [], changedFiles: [] })}\n` +
       `generation 必须等于 ${job.generation}；代次不符的报告会被拒绝（来自旧执行者）。\n` +

@@ -23,7 +23,7 @@ export interface HerdrAgent {
 export interface HerdrAdapterLike {
   ensureServer(): Promise<void>;
   createWorkspace(input: { cwd: string; label: string }): Promise<{ workspaceId: string; paneId: string }>;
-  startAgent(input: { name: string; worker: string; paneId: string; cwd?: string }): Promise<void>;
+  startAgent(input: { name: string; worker: string; paneId: string; cwd?: string; reportDir?: string }): Promise<void>;
   prompt(name: string, text: string): Promise<void>;
   listAgents(): Promise<HerdrAgent[]>;
   readPane(paneId: string, lines: number): Promise<string>;
@@ -67,10 +67,14 @@ function checked(result: CliResult): Record<string, any> | undefined {
 /** Parameter-array CLI only; killing a timed-out CLI never kills the herdr server. */
 export class HerdrAdapter implements HerdrAdapterLike {
   private readonly executable: string;
+  private readonly codexModel?: string;
+  private readonly codexReasoningEffort?: string;
   private serverStart?: Promise<void>;
 
-  constructor(opts: { executable?: string } = {}) {
+  constructor(opts: { executable?: string; codexModel?: string; codexReasoningEffort?: string } = {}) {
     this.executable = opts.executable ?? (existsSync(CURRENT) ? CURRENT : "herdr");
+    this.codexModel = opts.codexModel;
+    this.codexReasoningEffort = opts.codexReasoningEffort;
   }
 
   private run(args: string[], timeoutMs = 20_000, executable = this.executable): Promise<CliResult> {
@@ -151,13 +155,20 @@ export class HerdrAdapter implements HerdrAdapterLike {
     return { workspaceId, paneId };
   }
 
-  async startAgent(input: { name: string; worker: string; paneId: string; cwd?: string }): Promise<void> {
+  async startAgent(input: { name: string; worker: string; paneId: string; cwd?: string; reportDir?: string }): Promise<void> {
     // Native directory trust persists independently of MCP contents. Check on EVERY
     // Kimi launch, not just when its Trust menu happens to be visible.
     const safeCwd = input.worker === "kimi" && input.cwd !== undefined ? await this.checkKimiProject(input.cwd) : undefined;
     const args = ["agent", "start", input.name, "--kind", input.worker, "--pane", input.paneId, "--timeout", "60000"];
     // Kimi's --yolo still prompts. --auto is the explicitly authorised mode.
     if (input.worker === "kimi") args.push("--", "--auto");
+    if (input.worker === "codex") {
+      // Keep an unattended session out of update and hook-trust menus.
+      args.push("--", "--sandbox", "workspace-write", "--ask-for-approval", "never", "--disable", "hooks", "-c", "check_for_update_on_startup=false");
+      if (input.reportDir) args.push("--add-dir", input.reportDir);
+      if (this.codexModel) args.push("--model", this.codexModel);
+      if (this.codexReasoningEffort) args.push("-c", `model_reasoning_effort=${JSON.stringify(this.codexReasoningEffort)}`);
+    }
     const started = this.run(args, 80_000).then((result) => { checked(result); });
     if (input.worker !== "kimi") { await started; return; }
     const controller = new AbortController();

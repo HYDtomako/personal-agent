@@ -258,6 +258,30 @@ try {
     gate.resolve();
   });
 
+  await check("全局不限并发时三个独立项目同时运行，同一 Git 仓库继续排队", async () => {
+    const delivery = new FakeDelivery();
+    const f = fixture({ delivery, deliveryMode: "direct", maxConcurrent: 0 });
+    const sameRepo = path.join(f.root, "project-a-other-worktree");
+    fs.mkdirSync(sameRepo);
+    delivery.identities.set(sameRepo, { ...delivery.identify(sameRepo), commonDir: delivery.identify(f.a).commonDir });
+
+    const first = f.submit(f.a, { worker: "codex" });
+    const queued = f.submit(sameRepo, { worker: "kimi" });
+    const second = f.submit(f.b, { worker: "kimi" });
+    const third = f.submit(f.c, { worker: "claude" });
+    f.manager.start();
+
+    await Promise.all([first, second, third].map((job) => running(f, job)));
+    assert.equal(f.adapter.count("create"), 3);
+    assert.equal(f.manager.get(queued.id).status, "queued");
+    assert.equal(f.manager.get(queued.id).startedAt, undefined);
+
+    report(first);
+    await terminal(f, first, "completed");
+    await running(f, queued);
+    assert.equal(f.adapter.count("create"), 4);
+  });
+
   await check("同canonical cwd串行（含junction与Windows大小写）；排队不消耗deadline", async () => {
     const f = fixture();
     const alias = path.join(f.root, "project-alias");
@@ -835,7 +859,59 @@ try {
     assert.equal(restarted.submit({ ...input, cwd: f.b, name: "explicit-name" }, context).id, named.id, "explicit name dedupe survives persistence");
   });
 
-  await check("真实适配器仅mock spawn：Kimi --auto、prompt无wait、JSON文本解析、workspace定向关闭", async () => {
+  await check("默认执行器、单次覆盖及 Codex 报告目录能随任务持久化", async () => {
+    const f = fixture({ defaultWorker: "codex" });
+    const codex = f.submit(f.a);
+    const kimi = f.submit(f.b, { worker: "KIMI" });
+    assert.equal(codex.worker, "codex");
+    assert.equal(kimi.worker, "kimi");
+    const reportDir = path.join(f.opts.resultsDir, codex.id);
+    assert.equal(codex.reportPath, path.join(reportDir, "result.json"));
+    assert(fs.statSync(reportDir).isDirectory());
+    assert.equal(kimi.reportPath, path.join(f.opts.resultsDir, `${kimi.id}.json`));
+    const restored = new DelegationManager({ ...f.opts, defaultWorker: "kimi" });
+    managers.push(restored);
+    assert.equal(restored.get(codex.id).worker, "codex");
+    assert.equal(restored.get(codex.id).reportPath, codex.reportPath);
+    f.manager.start();
+    const live = await running(f, codex);
+    await running(f, kimi);
+    assert.deepEqual(f.adapter.calls.find(([operation, input]) => operation === "start" && input.name === codex.name)?.[1], {
+      name: codex.name, worker: "codex", paneId: live.paneId, cwd: live.executionCwd, reportDir,
+    });
+    assert.equal(f.adapter.calls.find(([operation, input]) => operation === "start" && input.name === kimi.name)?.[1].worker, "kimi");
+  });
+
+  await check("旧版排队的 Codex 任务启动前迁移结果目录，终态历史保留原路径", async () => {
+    const f = fixture({ defaultWorker: "codex" });
+    const queued = f.submit(f.a);
+    const historical = await f.manager.cancel(f.submit(f.b).id);
+    const reportDir = path.dirname(queued.reportPath);
+    const legacyQueuedPath = path.join(f.opts.resultsDir, `${queued.id}.json`);
+    const legacyHistoryPath = path.join(f.opts.resultsDir, `${historical.id}.json`);
+    fs.rmdirSync(reportDir);
+    const next = reopen(f, (jobs) => {
+      jobs.find((job) => job.id === queued.id).reportPath = legacyQueuedPath;
+      jobs.find((job) => job.id === historical.id).reportPath = legacyHistoryPath;
+    });
+
+    f.adapter.onStart = (input) => {
+      assert.equal(input.reportDir, reportDir);
+      assert(fs.statSync(reportDir).isDirectory());
+      const persisted = JSON.parse(fs.readFileSync(f.opts.file, "utf8")).jobs;
+      assert.equal(persisted.find((job) => job.id === queued.id).reportPath, queued.reportPath);
+      assert.equal(persisted.find((job) => job.id === historical.id).reportPath, legacyHistoryPath);
+    };
+    next.start();
+    const live = await running({ ...f, manager: next }, queued);
+    assert.equal(live.reportPath, queued.reportPath);
+    const prompt = f.adapter.calls.find(([operation]) => operation === "prompt")[2];
+    assert(prompt.includes(queued.reportPath));
+    assert(!prompt.includes(legacyQueuedPath));
+    assert.equal(next.get(historical.id).reportPath, legacyHistoryPath);
+  });
+
+  await check("真实适配器仅mock spawn：Kimi 与 Codex 启动参数、无等待投递和定向关闭", async () => {
     const calls = [];
     let paneReads = 0;
     mock.method(childProcess, "spawn", (command, args, options) => {
@@ -853,12 +929,15 @@ try {
       return child;
     });
     syncBuiltinESMExports();
-    const adapter = new HerdrAdapter({ executable: "SELFTEST-MOCK-NOT-A-REAL-EXECUTABLE" });
+    const executable = "SELFTEST-MOCK-NOT-A-REAL-EXECUTABLE";
+    const adapter = new HerdrAdapter({ executable, codexModel: "mock-codex-model", codexReasoningEffort: "high" });
     await adapter.ensureServer();
     assert.deepEqual(await adapter.createWorkspace({ cwd: "D:/fake", label: "fake; & not shell" }), { workspaceId: "mock-workspace", paneId: "mock-pane" });
     await adapter.startAgent({ name: "mock-agent", worker: "kimi", paneId: "mock-pane" });
     assert.equal(paneReads, 2);
-    await adapter.startAgent({ name: "mock-other", worker: "codex", paneId: "mock-pane" });
+    const reportDir = path.resolve("report directory with spaces");
+    await adapter.startAgent({ name: "mock-other", worker: "codex", paneId: "mock-pane", reportDir });
+    await new HerdrAdapter({ executable }).startAgent({ name: "mock-inherited", worker: "codex", paneId: "mock-pane" });
     assert.equal(paneReads, 2, "non-Kimi startup does not wait for a Kimi UI");
     await adapter.prompt("mock-agent", "task; & not shell");
     assert.equal((await adapter.listAgents())[0].terminal_id, "opaque");
@@ -868,7 +947,13 @@ try {
     await adapter.closeWorkspace("mock-workspace");
     const starts = calls.filter((call) => call.args[0] === "agent" && call.args[1] === "start");
     assert.deepEqual(starts[0].args, ["agent", "start", "mock-agent", "--kind", "kimi", "--pane", "mock-pane", "--timeout", "60000", "--", "--auto"]);
-    assert(!starts[1].args.includes("--auto"));
+    assert.deepEqual(starts[1].args, [
+      "agent", "start", "mock-other", "--kind", "codex", "--pane", "mock-pane", "--timeout", "60000", "--",
+      "--sandbox", "workspace-write", "--ask-for-approval", "never", "--disable", "hooks",
+      "-c", "check_for_update_on_startup=false", "--add-dir", reportDir, "--model", "mock-codex-model",
+      "-c", 'model_reasoning_effort="high"',
+    ]);
+    assert(!starts[2].args.some((arg) => arg.startsWith("model_reasoning_effort=")));
     assert(!calls.some((call) => call.args.includes("--wait") || call.args.includes("--yolo")));
     assert(calls.every((call) => call.options.shell === false));
     assert(calls.some((call) => JSON.stringify(call.args) === JSON.stringify(["workspace", "close", "mock-workspace"])));

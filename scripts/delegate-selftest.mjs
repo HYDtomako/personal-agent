@@ -85,7 +85,7 @@ function contractResponse(call) {
   }
   if (method === "POST" && url.pathname === base) {
     // A queued job has neither a pane nor a running CA; acceptance must still return immediately.
-    return response(202, { ok: true, job: job({ worker: body.worker, name: body.name || "server-generated-name" }) });
+    return response(202, { ok: true, job: job({ worker: body.worker ?? "codex", name: body.name || "server-generated-name" }) });
   }
   if (method === "GET" && url.pathname === base) return response(200, { ok: true, jobs: [job()] });
   if (method === "GET" && url.pathname.endsWith("/output")) return response(200, { ok: true, job: job(), output });
@@ -196,13 +196,15 @@ try {
   assert.equal(result.details?.job_id, "offline-job-id");
   assert.equal(result.details?.status, "queued");
   assert.match(message(result), /后台已接收.*offline-job-id/);
-  assert.match(message(result), /不代表执行成功/);
+  assert.match(message(result), /队列已接收，尚未执行完成/);
+  assert.match(message(result), /继续派发本轮其余已明确的任务/);
   assert.match(message(result), /普通聊天可继续/);
-  assert.match(message(result), /不要本轮反复查询/);
+  assert.match(message(result), /无需查询刚提交的任务/);
   const dispatched = preflightAndPost();
   assert.equal(dispatched.url.href, "http://127.0.0.1:19878/api/delegations");
   assert.equal(dispatched.headers.get("x-token"), envToken);
-  assert.deepEqual(dispatched.body, { ...dispatchParams, worker: "kimi", timeoutMs: 3_600_000, requestId: "turn-from-main-thread" });
+  assert.deepEqual(dispatched.body, { ...dispatchParams, timeoutMs: 3_600_000, requestId: "turn-from-main-thread" });
+  assert.equal(result.details.worker, "codex", "回执由服务端提供实际执行器");
   assert.equal(result.details.cwd, cwd);
   assert.equal(result.details.executionCwd, executionCwd);
   assert.notEqual(result.details.cwd, result.details.executionCwd);
@@ -705,19 +707,20 @@ try {
   pass("前端离线重试确认→feature GET→integrate POST/202；不重跑 CA、不解除 hold、不锁聊天");
 
   const extensionSource = originalRead(path.join(root, "workspace", ".pi", "extensions", "delegate-tools.ts"), "utf8");
-  const system = originalRead(path.join(root, "workspace", ".pi", "SYSTEM.md"), "utf8");
+  const system = originalRead(path.join(root, "workspace", ".pi", "SYSTEM.example.md"), "utf8");
   assert.doesNotMatch(extensionSource, /node:child_process|\bspawn\s*\(|\bexec(?:File|Sync)?\s*\(|ensureServer|readPane|\bsleep\s*\(/);
   assert.match(extensionSource, /--auto/);
-  assert.match(system, /--auto.*完全自动/);
-  assert.match(system, /300 秒/);
+  assert.match(system, /当次点名时传 `worker`.*使用 `delegations\.defaultWorker`/);
+  assert.match(system, /后台委派使用完全自动模式/);
+  assert.match(system, /180 秒.*agent\.timeoutMs/);
   assert.match(system, /15 分钟无进展/);
   assert.match(system, /240 分钟（4 小时）/);
-  assert.match(system, /不要每次派活用键盘重新切模型/);
-  assert.match(system, /不要再手动 qq_send 重复回执/);
+  assert.match(system, /不要在派活时用键盘重新切模型/);
+  assert.match(system, /不要再(?:手动 |用 )qq_send 重复(?:回执|发)/);
   assert.match(system, /旧文件信箱 fallback/);
   assert.match(system, /projectDelivery === true/);
   assert.match(system, /默认 `isolation=direct`.*job\.cwd.*原项目/);
-  assert.match(system, /只有胡同学明确要求隔离.*isolation=worktree/);
+  assert.match(system, /只有用户明确要求隔离.*isolation=worktree/);
   assert.match(system, /不论哪种模式.*禁止自行 `git commit\/push\/merge\/stash\/reset`/);
   assert.match(system, /direct 模式下改动已经在原项目/);
   assert.match(system, /禁止 agent_dispatch\/agent_integrate\/reply\/keys\/cancel\/close/);

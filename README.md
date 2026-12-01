@@ -81,7 +81,7 @@ npm run app:uninstall    # 卸掉快捷方式
 
 ## 后台编码任务与时限
 
-PA 的对话轮次与 CA 编码任务现在分开运行。`agent_dispatch` 只提交持久任务并返回编号，PA 随即结束当前轮，聊天可以继续；`agent_wait` 是兼容名称，只读一次状态快照，不再长时间等待。CA 不绑定具体执行器：任何能在终端里非交互跑起来的 coding CLI 都可以，由 herdr 起在独立工作区中，以完全自动（Never Ask）参数启动，仍须遵守原任务范围和用户授权。
+PA 的对话轮次与 CA 编码任务分开运行。`agent_dispatch` 提交持久任务并返回编号。PA 提交本轮的任务后即可结束当前轮，聊天可以继续。`agent_wait` 只读一次状态快照。PA 为每个 CA 任务创建独立的 Herdr 终端工作区，由 Herdr 启动所选 CLI 并跟踪状态。
 
 | 设置 | 默认值 | 含义 |
 |---|---:|---|
@@ -91,9 +91,9 @@ PA 的对话轮次与 CA 编码任务现在分开运行。`agent_dispatch` 只�
 | `delegations.idleWarningMs` | 900000（15 分钟） | 无可观察进展时提醒，不立即杀掉 CA |
 | `delegations.startupTimeoutMs` | 120000（2 分钟） | 启动阶段的保护时限 |
 | `delegations.reviewTimeoutMs` | 180000（3 分钟） | 独立验收时限，不占普通聊天执行器 |
-| `delegations.maxConcurrent` | 2 | CA 并发上限，同一真实工作目录串行 |
+| `delegations.maxConcurrent` | 2 | CA 全局并发上限，`0` 表示不限，同一项目的任务串行 |
 
-执行器自身的首次目录 Trust 门独立于自动参数。PA 仅在实际弹框目录与本任务 cwd 精确相符、且启动前及确认前都未发现项目 MCP 配置文件时自动确认；每次后续启动仍会重新检查。有项目 MCP 文件、Git 根无法确认或配置不可读时拒绝自动启用并明确报告。这个原生目录信任会持久化，不绑定 MCP 内容；在终端里手工启动执行器不经过 PA 的前置检查，仍遵循该执行器自己的信任语义。用户级 MCP 配置未修改。
+Kimi Code 的首次目录信任独立于 `--auto`。PA 仅在实际弹框目录与本任务 cwd 精确相符、且启动前及确认前都未发现项目 MCP 配置文件时自动确认。后续每次启动仍会重新检查。有项目 MCP 文件、Git 根无法确认或配置不可读时拒绝自动确认并报告。目录信任由 Kimi Code 持久化，在终端手工启动时遵循 CLI 自身的信任规则。
 
 后台任务记录在 `memory/delegations.json`，CA 结果报告在 `memory/delegation-results/`，独立验收记录在 `memory/delegation-reviews/`。每个任务的状态变化按行追加到 `memory/delegation-trace/<任务id>.jsonl`（单任务 2 MiB 上限），用于排查失联、接管和验收阶段；输出快照不写进轨迹。`completed` 只代表 CA 提交了完成报告；系统再核对实际文件与测试，无法核实会明确显示尚未验收，不能把接收或执行结束当成成功。
 
@@ -104,6 +104,30 @@ Telegram 使用 `POST /api/requests` 立即入队，接收和通知投递循环�
 页面的“后台任务”面板可查看缓存输出和取消指定任务；聊天的“停止”和“新对话”不取消 CA。超时/取消只关闭该任务自己的 herdr 工作区，不停止整个 herdr；已脱离终端的外部子进程不保证被终止。任务和通知记录保留以便排查，未确认通知不丢弃。
 
 升级运行中的服务需要 `node app/launch.ts --restart --no-window`，修改 `.pi/SYSTEM.md` 则下一轮生效。正常重启 PA 不重新派发已有 CA；先确认没有正在处理的 PA 对话，避免中断短轮次。
+
+## 接入与切换编码执行器
+
+1. 安装目标 CLI，并在运行 PA 的同一用户终端检查它能启动，例如 `codex --version`。用 CLI 自身的方式完成登录，Codex 可以用 `codex login status` 检查登录状态。
+2. 运行 `herdr agent start --help`，查看当前 Herdr 版本支持的 `--kind`。Codex、Kimi Code、Claude Code 分别使用 `codex`、`kimi`、`claude`。Codex 委派使用 `workspace-write` 沙箱和 `never` 审批策略，其任务报告目录也允许写入。PA 启动的 Codex 会话跳过 Hook 和启动时更新检查。Kimi Code 继续使用 `--auto`。其他 CLI 的权限和首次使用交互由各自的配置决定。
+3. 单次切换时，在 PA 对话里发“这次用 Codex 在 `D:\我的项目` 修复……”或“这个任务用 Kimi Code”。PA 会把所选的执行器作为 `agent_dispatch` 的 `worker`。API 调用方可以在 `POST /api/delegations` 的 JSON 中传 `"worker": "codex"`。已有任务按提交时选择的执行器继续运行。
+
+新建配置时，`config.example.json` 将 Codex 设为默认执行器。旧配置缺少 `delegations.defaultWorker` 时默认使用 Kimi Code。要修改默认执行器，在 `config.json` 的 `delegations` 对象内设置 `"defaultWorker": "codex"` 或 `"defaultWorker": "kimi"`，然后运行 `node app/launch.ts --restart --no-window`。对话中明确指定的执行器优先于默认值。网页顶部的模型切换用于 PA 自身的聊天模型。
+
+一条消息可以派发多个独立任务。
+
+> 把这两项分别派发到后台并行处理。用 Codex 在 `D:\projects\web` 修复登录页报错，用 Kimi Code 在 `D:\projects\api` 补上健康检查的测试。请给我两个任务编号。
+
+在 `config.json` 中将 `delegations.maxConcurrent` 设为 `0`，重启 PA 后即可取消后台编码任务的全局并发上限。正整数表示同时运行的任务数上限，省略时为 `2`。同一项目的任务依次执行。
+
+`delegations.codexModel` 和 `delegations.codexReasoningEffort` 分别设置 PA 派发的 Codex 会话所用模型和推理强度，例如 `gpt-6.1-sol` 和 `high`。省略的字段沿用 Codex CLI 配置。修改后重启 PA 生效。
+
+Claude Code 在新项目可能要求信任目录。先在该项目里手动运行 `claude`，确认目录和权限后，再从 PA 指定 `worker: claude`。其他 Herdr 原生执行器同样先在本机终端确认 CLI 能启动和登录，再用 `--kind` 列表中的名称派发小任务验证。
+
+`herdr agent start --help` 未列出的 CLI（例如 ZCode）可以手动打开 Herdr pane 运行。要交给 PA 自动派发，需有一层适配来启动 CLI、提交任务、上报执行状态并生成 PA 结果报告。[Herdr 自定义代理接入](https://herdr.dev/tui/docs/add-herdr-support/)
+
+### Herdr 与 Codex 的版本
+
+用 Herdr 工作区内的 `codex --version` 确认实际执行文件版本。已在 Windows 的 Herdr 0.9.3 上验证 Codex 派发。GPT-6.2 Sol 需要 Codex CLI 0.166.0 或更新版本。测试中，Herdr 找到的旧版 CLI 0.162.1 返回 `model_not_in_accessible_catalog`。在同一 Herdr 会话中改用较新 CLI 后，`gpt-6.2-sol` / `high` 正常回复。若装有多个 Codex，检查 Herdr 工作区的 PATH 顺序。 [OpenAI 版本要求](https://help.openai.com/en/articles/20001275-chatgpt-work-and-codex)
 
 ## 委派执行模式
 

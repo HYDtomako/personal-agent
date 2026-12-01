@@ -374,7 +374,7 @@ const SCHEMA_DISPATCH = {
     task: { type: "string", description: "完整任务：用户目标、允许改动范围、验收条件、必要上下文与项目规则；不得携带密钥" },
     cwd: { type: "string", description: "原项目目录（本机绝对路径）。默认 direct：CA 直接在这里修改，不创建隔离树或副本" },
     isolation: { type: "string", enum: ["direct", "worktree"], description: "默认 direct（直接改原项目）；只有用户明确要求隔离、或任务风险很高时才用 worktree" },
-    worker: { type: "string", description: "可选执行器，默认 kimi；只有用户明确要求才改用 claude/codex 等" },
+    worker: { type: "string", description: "本次执行器，如 kimi、codex、claude。用户没有点名时留空，由主服务使用已配置的默认执行器" },
     name: { type: "string", description: "可选任务名称，未填时由后台生成" },
     timeout_minutes: { type: "number", exclusiveMinimum: 0, maximum: MAX_TIMEOUT_MINUTES, default: DEFAULT_TIMEOUT_MINUTES, description: "CA 独立执行 deadline（分钟），默认 60，最大 240；不是 PA 等待时间" },
     wait_ms: { type: "number", description: "仅兼容旧调用，完全忽略；派发始终只等短 HTTP 接收回执，不等执行器启动或任务完成" },
@@ -426,13 +426,13 @@ export default function delegateToolsExtension(pi: ExtensionAPI) {
     name: "agent_dispatch",
     label: "Agent Dispatch",
     description: "向主服务提交持久后台编程任务，立即取得 job ID；不等执行器启动或 CA 完成。",
-    promptSnippet: "agent_dispatch: enqueue a persistent background coding job (default kimi), then end this PA turn",
+    promptSnippet: "agent_dispatch: enqueue one persistent background coding job",
     promptGuidelines: [
-      "编程实现、修复、重构、测试应完整委派；默认 kimi，只有用户明确要求才换其他执行器。",
+      "编程实现、修复、重构、测试应完整委派。用户点名时传本次 worker；其他情况由主服务使用已配置的默认执行器。",
       "Kimi 的 --auto（完全自动）由后台 adapter 保证；不切回询问模式，也不扩大用户授权范围。",
-      "沿用已配置的 DeepSeek/deepseek-flash，不要每次用按键重选模型。",
+      "各执行器沿用已配置的模型。Kimi 使用 DeepSeek/deepseek-flash。",
       "wait_ms 完全忽略。timeout_minutes 是 CA 独立 deadline，默认 60 分钟、上限 240 分钟，不是 PA 等待。",
-      "收到 job ID 只说明后台接收；立即结束当前轮，普通聊天继续，不要循环 agent_wait/read/status。",
+      "用户本轮要求多项独立任务时，分别调用 agent_dispatch，为每项传各自的 cwd 和明确指定的 worker。全部派发后汇总 job ID 并结束当前轮。收到编号表示后台已接收，不循环 agent_wait/read/status。",
       "先 GET /api/status 确认 projectDelivery=true 再提交。查询历史任务不受此门控。",
       "默认 isolation=direct：CA 直接在 cwd 原项目里修改；没有 worktree、没有回写、没有交付 hold。改动会立即落在原项目，PA 之后只做独立验收。",
       "只有用户明确要求隔离，或任务风险很高时，才传 isolation=worktree。worktree 模式才会创建隔离树并在通过后回写原项目。",
@@ -445,18 +445,18 @@ export default function delegateToolsExtension(pi: ExtensionAPI) {
       return guarded("派发", true, async (cfg) => {
         const task = String(params.task ?? "").trim();
         const cwd = String(params.cwd ?? "").trim();
-        const worker = (String(params.worker ?? "").trim() || "kimi").toLowerCase();
+        const worker = String(params.worker ?? "").trim().toLowerCase();
         if (!task) throw new Error("任务描述为空。");
         if (!cwd || !path.isAbsolute(cwd)) throw new Error("cwd 必须是目标项目在本机的绝对路径。");
         if (!existsSync(cwd)) throw new Error("目标目录不存在，请先确认项目路径。");
-        if (!/^[a-z0-9_-]+$/.test(worker)) throw new Error("worker 名称无效。");
+        if (worker && !/^[a-z0-9][a-z0-9_-]{0,39}$/.test(worker)) throw new Error("worker 名称无效。");
         const minutes = params.timeout_minutes === undefined ? DEFAULT_TIMEOUT_MINUTES : params.timeout_minutes;
         if (typeof minutes !== "number" || !Number.isFinite(minutes) || minutes <= 0 || minutes > MAX_TIMEOUT_MINUTES || Math.round(minutes * 60_000) < 1) {
           throw new Error("timeout_minutes 必须大于 0 且不超过 240 分钟（默认 60）。");
         }
         const isolation = params.isolation === undefined ? undefined : String(params.isolation);
         if (isolation !== undefined && !["direct", "worktree"].includes(isolation)) throw new Error("isolation 只能是 direct 或 worktree。");
-        const body: Record<string, unknown> = { task, cwd, worker, timeoutMs: Math.round(minutes * 60_000), ...(isolation ? { isolation } : {}) };
+        const body: Record<string, unknown> = { task, cwd, timeoutMs: Math.round(minutes * 60_000), ...(worker ? { worker } : {}), ...(isolation ? { isolation } : {}) };
         const name = String(params.name ?? "").trim();
         if (name) body.name = name;
         const requestId = (process.env.PI_REQUEST_ID ?? "").trim();
@@ -464,7 +464,7 @@ export default function delegateToolsExtension(pi: ExtensionAPI) {
         await requireProjectDelivery(cfg, "任务未派发");
         const job = jobFrom(await request(cfg, "", body, 202));
         return text(
-          `后台已接收持久任务：${formatJob(job)}。\n这只是接收回执，不代表执行成功。普通聊天可继续；完成/失败后主服务会独立唤起验收并自动回原渠道。请立即结束当前轮，不要本轮反复查询。`,
+          `后台已接收持久任务：${formatJob(job)}。\n任务结束后主服务会独立验收并回传。请继续派发本轮其余已明确的任务，再汇总编号并结束当前轮。普通聊天可继续，无需查询刚提交的任务。`,
           { ...jobDetails(job), accepted: true },
         );
       });

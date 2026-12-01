@@ -56,11 +56,18 @@ export interface AgentConfig {
   delegations?: {
     /** direct（默认）：CA 直接在原项目修改；worktree：隔离树 + 回写。 */
     mode?: "direct" | "worktree";
+    /** 派发未指定 worker 时使用的 Herdr 执行器，默认 kimi。 */
+    defaultWorker?: string;
+    /** 可选：只覆盖 PA 派发的 Codex 会话所用模型。 */
+    codexModel?: string;
+    /** 可选：只覆盖 PA 派发的 Codex 会话所用推理强度。 */
+    codexReasoningEffort?: string;
     timeoutMs?: number;
     maxTimeoutMs?: number;
     idleWarningMs?: number;
     pollIntervalMs?: number;
     startupTimeoutMs?: number;
+    /** 0 不限制后台执行器总数，省略时为 2。 */
     maxConcurrent?: number;
     reviewTimeoutMs?: number;
     qqBridgeDir?: string;
@@ -142,8 +149,12 @@ export function loadConfig(path: string): AgentConfig {
   positive("notion.timeoutMs", cfg.notion?.timeoutMs);
   positive("notion.connectTimeoutMs", cfg.notion?.connectTimeoutMs);
   positive("memory.cacheTtlSeconds", cfg.memory?.cacheTtlSeconds);
-  for (const field of ["timeoutMs", "maxTimeoutMs", "idleWarningMs", "pollIntervalMs", "startupTimeoutMs", "maxConcurrent", "reviewTimeoutMs"] as const) {
+  for (const field of ["timeoutMs", "maxTimeoutMs", "idleWarningMs", "pollIntervalMs", "startupTimeoutMs", "reviewTimeoutMs"] as const) {
     positive(`delegations.${field}`, cfg.delegations?.[field]);
+  }
+  const delegationMaxConcurrent = cfg.delegations?.maxConcurrent;
+  if (delegationMaxConcurrent !== undefined && (!Number.isSafeInteger(delegationMaxConcurrent) || delegationMaxConcurrent < 0)) {
+    throw new Error(`config ${path}: delegations.maxConcurrent 必须是非负整数，0 表示不限`);
   }
   // 未显式设 timeoutMs 时不比较：默认 1h 由 DelegationManager 按 maxTimeoutMs 自动 clamp。
   if (cfg.delegations?.timeoutMs !== undefined && cfg.delegations.timeoutMs > (cfg.delegations.maxTimeoutMs ?? 14_400_000)) {
@@ -151,6 +162,27 @@ export function loadConfig(path: string): AgentConfig {
   }
   if (cfg.delegations?.mode !== undefined && !["direct", "worktree"].includes(cfg.delegations.mode)) {
     throw new Error(`config ${path}: delegations.mode 只能是 direct 或 worktree`);
+  }
+  if (cfg.delegations?.defaultWorker !== undefined) {
+    const worker = cfg.delegations.defaultWorker;
+    if (typeof worker !== "string" || !/^[a-z0-9][a-z0-9_-]{0,39}$/i.test(worker.trim())) {
+      throw new Error(`config ${path}: delegations.defaultWorker 必须是有效的执行器名称`);
+    }
+    cfg.delegations.defaultWorker = worker.trim().toLowerCase();
+  }
+  if (cfg.delegations?.codexModel !== undefined) {
+    const model = cfg.delegations.codexModel;
+    if (typeof model !== "string" || !/^[a-z0-9][a-z0-9._:/-]{0,127}$/i.test(model.trim())) {
+      throw new Error(`config ${path}: delegations.codexModel 必须是有效的模型 ID`);
+    }
+    cfg.delegations.codexModel = model.trim();
+  }
+  if (cfg.delegations?.codexReasoningEffort !== undefined) {
+    const effort = cfg.delegations.codexReasoningEffort;
+    if (typeof effort !== "string" || !/^(?:none|minimal|low|medium|high|xhigh|max|ultra)$/i.test(effort.trim())) {
+      throw new Error(`config ${path}: delegations.codexReasoningEffort 必须是有效的推理强度，例如 high`);
+    }
+    cfg.delegations.codexReasoningEffort = effort.trim().toLowerCase();
   }
   validateTelegram(cfg, path);
   return cfg;
