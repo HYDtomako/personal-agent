@@ -15,6 +15,8 @@ export interface ScheduledTask {
   at?: string;
   days?: number[]; // 1-7（周一=1）；配合 time 使用，缺省=每天
   enabled?: boolean;
+  /** 先运行本地 dreaming 核对，再把本轮报告交给任务。 */
+  dreaming?: boolean;
   prompt: string;
 }
 
