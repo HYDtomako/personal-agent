@@ -4,7 +4,7 @@ import {
   readFileSync, readSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import path from "node:path";
-import { HerdrAdapter } from "./herdr.ts";
+import { AgentStartupError, HerdrAdapter, agentBlockerHints, classifyAgentBlocker } from "./herdr.ts";
 import type { HerdrAdapterLike, HerdrAgent } from "./herdr.ts";
 import type { ReplySource } from "./protocol.ts";
 import type { DeliveryRecord, ProjectIdentity } from "./project-delivery.ts";
@@ -67,6 +67,7 @@ export interface DelegationJob {
   report?: DelegationReport;
   notifiedAt?: string;
   launchPhase?: "reserved" | "preparing_files" | "prepared_files" | "creating" | "created" | "starting_agent" | "prompting" | "submitted";
+  startupBlocker?: AgentStartupError["blocker"] | "codex-folder-trust" | "codex-unidentified";
   attentionAt?: string;
   attentionNotifiedAt?: string;
   attentionSequence?: number;
@@ -457,6 +458,7 @@ export class DelegationManager {
         if (job.generation === undefined) job.generation = 1;
         if (!Number.isSafeInteger(job.generation) || job.generation < 1) throw new Error("任务 generation 无效");
         if (job.liveness !== undefined && !["unknown", "live", "suspect", "lost"].includes(job.liveness)) throw new Error("任务 liveness 无效");
+        if (job.startupBlocker !== undefined && !["codex-folder-trust", "codex-unidentified", "timeout", "unidentified", ...Object.keys(agentBlockerHints)].includes(job.startupBlocker)) throw new Error("任务 startupBlocker 无效");
         if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(job.name) || !/^[a-z0-9][a-z0-9_-]{0,39}$/.test(job.worker) || job.task.length > 100_000) throw new Error("任务名称、worker或描述无效");
         if (!path.isAbsolute(job.cwd) || !path.isAbsolute(job.canonicalCwd)) throw new Error("任务目录无效");
         for (const key of ["direct", "deliveryManaged", "deliveryHold"] as const) {
@@ -737,8 +739,12 @@ export class DelegationManager {
       if (!this.live(id, epoch)) return;
       this.update(id, { status: "running", launchPhase: "submitted", promptSentAt: iso(this.now()), lastProgressAt: iso(this.now()), message: "任务已后台投递；等待结构化结果报告，正常聊天无需等待。" });
     } catch (error) {
-      if (this.live(id, epoch)) this.finish(id, "failed", `启动/投递失败（不自动重试以免重复执行）：${errorText(error)}`);
-      else this.log("[delegations] interrupted launch", id, errorText(error));
+      const job = this.live(id, epoch);
+      if (job) {
+        const failure = error instanceof AgentStartupError && job.launchPhase === "starting_agent"
+          ? error : `启动/投递失败（不自动重试以免重复执行）：${errorText(error)}`;
+        this.finish(id, "failed", failure);
+      } else this.log("[delegations] interrupted launch", id, errorText(error));
     }
   }
 
@@ -861,11 +867,11 @@ export class DelegationManager {
       const status = (agent.agent_status ?? "").toLowerCase();
       const quietMs = now - Date.parse(current.lastProgressAt ?? current.startedAt!);
       // Only the CURRENT agent state / quiet tail can flag a blocker. Old test failures are not fatal.
-      const tail = progressText(current.lastOutput).split(/\r?\n/).slice(-8).join("\n");
-      const blocker = /(?:authentication (?:failed|required)|provider\.auth_error|not logged in|please (?:log|sign) in|invalid api key|\bModel\b[^\r\n]{0,240}\bis not configured\b|approval required|awaiting (?:approval|permission)|Run this command\?|Apply these edits\?|trust this (?:folder|directory)|是否允许|等待授权|请先登录)/i.test(tail)
-        || (/\b403\b/.test(tail) && /\bsubscription\b/i.test(tail) && /\bKimi\s+Code\b/i.test(tail));
-      if ((status === "blocked" || (output.status === "fulfilled" && blocker)) && quietMs >= QUIET_BLOCKED_MS) {
-        this.attention(id, "blocked", "当前 CA 可能停在认证或审批界面；需要关注，未自动确认或终止任务。");
+      const tail = output.status === "fulfilled" ? progressText(current.lastOutput).split(/\r?\n/).slice(-8).join("\n") : "";
+      const blocker = classifyAgentBlocker(tail);
+      if ((status === "blocked" || blocker) && quietMs >= QUIET_BLOCKED_MS) {
+        const hint = blocker ? agentBlockerHints[blocker] : "执行器显示已阻塞，PA 尚未识别具体原因";
+        this.attention(id, "blocked", `${hint}。可在后台任务面板查看缓存输出。`);
         this.update(id, { missingReportSince: undefined });
       } else if (agent.launch_pending || agent.interactive_ready === false) {
         this.update(id, { missingReportSince: undefined });
@@ -925,11 +931,29 @@ export class DelegationManager {
     this.notify(this.jobs.get(id)!, "attention");
   }
 
-  private finish(id: string, status: "completed" | "failed" | "timed_out" | "cancelled", message: string, report?: DelegationReport): void {
+  private finish(id: string, status: "completed" | "failed" | "timed_out" | "cancelled", reason: string | AgentStartupError, report?: DelegationReport): void {
     const job = this.jobs.get(id)!;
     if (isTerminal(job)) return;
+    let message = typeof reason === "string" ? reason : reason.message;
+    const startupError = typeof reason === "string" ? undefined : reason;
+    if (startupError) {
+      const state = { blocked: "受阻", failed: "失败", "timed-out": "超时" }[startupError.state];
+      const prefix = `后台任务 ${job.name} 的指令尚未发出。${job.worker} 启动${state}。`;
+      if (startupError.blocker === "folder-trust") {
+        message = `${prefix}执行器要求确认目录信任。目录是 ${job.executionCwd ?? job.cwd}。如果你信任这个目录，请在本机打开对应的 CLI 并确认。`;
+      } else {
+        const hint = startupError.blocker === "unidentified" || startupError.blocker === "timeout"
+          ? "PA 尚未识别具体原因" : agentBlockerHints[startupError.blocker];
+        const evidence = startupError.screen ? "可在后台任务面板查看终端画面和启动错误。" : "终端画面无法读取，可在后台任务面板查看启动错误。";
+        message = `${prefix}${hint}。${evidence}`;
+      }
+    }
     this.update(id, {
       status, message, finishedAt: iso(this.now()), ...(report ? { report, reportIssue: undefined } : {}),
+      ...(startupError ? {
+        startupBlocker: startupError.blocker,
+        lastOutput: [startupError.screen, `启动错误：${errorText(startupError)}`].filter(Boolean).join("\n\n"),
+      } : {}),
       cleanupPending: Boolean(job.workspaceId || this.launches.has(id)),
     });
     this.trace(this.jobs.get(id)!, "terminal", {

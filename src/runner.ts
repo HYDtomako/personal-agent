@@ -29,7 +29,7 @@ export interface PiResult {
 export type PiEvent =
   | { kind: "delta"; text: string }
   | { kind: "tool_start"; id: string; name: string; detail: string }
-  | { kind: "tool_end"; id: string; name: string; isError: boolean; detail: string }
+  | { kind: "tool_end"; id: string; name: string; isError: boolean; detail: string; jobDetails?: unknown }
   | { kind: "usage"; tokens: number; cost: number; cumulative?: true }
   | { kind: "done"; ok: boolean; text: string; durationMs: number; error?: string };
 
@@ -153,6 +153,7 @@ export class PiRunner {
     let fallback: ReturnType<typeof setTimeout> | undefined;
     let buffer = "", finalText = "", lastText = "", stderr = "";
     let spawnError: string | undefined;
+    let modelError: string | undefined;
     let lastActivityAt = performance.now();
     const pendingTools = new Map<string, { name: string; detail: string; at: number }>();
     const decoder = new StringDecoder("utf8");
@@ -192,17 +193,22 @@ export class PiRunner {
         emit({ kind: "tool_start", id, name, detail });
       } else if (type === "tool_execution_end") {
         const id = String(event.toolCallId ?? "");
+        const name = String(event.toolName ?? "tool");
         pendingTools.delete(id);
         lastActivityAt = performance.now();
-        emit({ kind: "tool_end", id, name: String(event.toolName ?? "tool"), isError: event.isError === true, detail: previewResult(event.result) });
+        const jobDetails = ["agent_status", "agent_read", "agent_cancel", "agent_close"].includes(name) ? event.result?.details : undefined;
+        emit({ kind: "tool_end", id, name, isError: event.isError === true, detail: previewResult(event.result), jobDetails });
       } else if (type === "message_end" && event.message?.role === "assistant") {
+        modelError = assistantError(event.message);
         const text = textOf(event.message.content);
         if (text) lastText = text;
         const usage = monitor.usage();
         if (usage) emit({ kind: "usage", tokens: usage.tokens, cost: usage.cost, cumulative: true });
       } else if (type === "agent_settled" || type === "agent_end") {
         if (Array.isArray(event.messages)) {
-          const texts = event.messages.filter((message: any) => message?.role === "assistant").map((message: any) => textOf(message.content)).filter(Boolean);
+          const messages = event.messages.filter((message: any) => message?.role === "assistant");
+          if (messages.length) modelError = assistantError(messages.at(-1));
+          const texts = messages.map((message: any) => textOf(message.content)).filter(Boolean);
           if (texts.length) finalText = texts.join("\n\n");
         }
       }
@@ -243,8 +249,8 @@ export class PiRunner {
         this.running.delete(child);
         this.aborters.delete(child);
         finalText ||= lastText;
-        const ok = !stopped && !spawnError && code === 0;
-        const error = stopped?.error ?? spawnError ?? (ok ? undefined : "pi 执行失败: " + (stderr.trim() || "退出码 " + code).slice(-1000));
+        const ok = !stopped && !spawnError && !modelError && code === 0;
+        const error = stopped?.error ?? spawnError ?? modelError ?? (ok ? undefined : "pi 执行失败: " + (stderr.trim() || "退出码 " + code).slice(-1000));
         const reason = stopped?.reason ?? (ok ? "completed" : "failed");
         const result: PiResult = { ok, text: finalText, durationMs: Math.max(0, performance.now() - started), usage: monitor.usage(), metrics: monitor.metrics(queueMs, reason), error };
         emit({ kind: "done", ok, text: finalText, durationMs: result.durationMs, error });
@@ -252,6 +258,13 @@ export class PiRunner {
       });
     });
   }
+}
+
+function assistantError(message: { stopReason?: unknown; errorMessage?: unknown }): string | undefined {
+  if (message.stopReason === "aborted") return "模型请求已中断";
+  if (message.stopReason !== "error") return undefined;
+  const detail = typeof message.errorMessage === "string" ? message.errorMessage.trim().slice(0, 1000) : "";
+  return detail ? `模型服务返回错误：${detail}` : "模型服务返回错误";
 }
 
 /** 取消息里的正文（content 可能是字符串或分段数组）。 */

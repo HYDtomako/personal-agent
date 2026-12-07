@@ -54,6 +54,7 @@ interface Job {
   deliveryHold?: boolean;
   projectIdentity?: unknown;
   delivery?: unknown;
+  noticeReceipt?: unknown;
 }
 
 interface DeliverySummary {
@@ -344,6 +345,9 @@ function formatJob(job: Job): string {
     lines.push("交付=legacy（未提供交付记录），无法据此确认原项目已更新。");
   }
   if (publicString(job.message)) lines.push(`主服务结论：${publicString(job.message)}`);
+  if (isRecord(job.noticeReceipt) && typeof job.noticeReceipt.text === "string") {
+    lines.push(`如需向用户确认这个结果，可以直接用这句：${job.noticeReceipt.text}`);
+  }
   return lines.join("\n");
 }
 
@@ -356,7 +360,9 @@ function jobDetails(job: Job): Record<string, unknown> {
     executionCwd: publicString(job.executionCwd) ?? delivery?.executionCwd, targetBranch: identity.targetBranch,
     notifiedAt: typeof job.notifiedAt === "number" ? job.notifiedAt : publicString(job.notifiedAt),
     deliveryManaged: job.deliveryManaged === true, deliveryHold: job.deliveryHold === true,
-    message: publicString(job.message), requestId: publicString(job.requestId), ...(delivery ? { delivery } : { deliveryMode: "legacy" }),
+    message: publicString(job.message), requestId: publicString(job.requestId),
+    ...(isRecord(job.noticeReceipt) ? { noticeReceipt: job.noticeReceipt } : {}),
+    ...(delivery ? { delivery } : { deliveryMode: "legacy" }),
   };
 }
 
