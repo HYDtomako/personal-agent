@@ -11,6 +11,7 @@ import { ChatStore, type ChatMessage, type ChatMeta } from "./store.ts";
 import { ingestUploads } from "./uploads.ts";
 import { GuiServer } from "./server.ts";
 import { TaskScheduler, type ScheduledTask } from "./tasks.ts";
+import { prepareDreamingPrompt } from "./dreaming.ts";
 import { acquireInstance } from "../app/runtime.mjs";
 import { ConversationQueue, type ConversationInput, type ConversationRequest, type ConversationResult } from "./requests.ts";
 import { NotificationStore } from "./notifications.ts";
@@ -196,7 +197,11 @@ const notionCache = notionMemory
   : undefined;
 
 const store = new ChatStore(path.join(root, "memory", "chat.jsonl"));
-if (store.compact()) log("[store] 对话记录已压缩");
+try {
+  if (store.compact()) log("[store] 旧对话已归档，展示日志已裁剪");
+} catch (error) {
+  log("[store] 未能裁剪对话记录，保留当前日志：", error instanceof Error ? error.message : String(error));
+}
 
 const uploadDir = path.join(workspaceDir, "attachments");
 const notifications = new NotificationStore({ file: path.join(root, "memory", "notifications.json") });
@@ -297,8 +302,8 @@ const server = new GuiServer({
   onReset: () => {
     if (conversationActive) throw new Error("当前对话仍在处理，请先停止再开新对话");
     requests.cancelQueued("已开启新对话，取消尚未开始的请求");
-    memory.resetSession(userId);
     store.clear();
+    memory.resetSession(userId);
     server.broadcast("reset", {});
     server.broadcast("busy", { busy: false });
     log("[gui] 已开启新对话；后台编码任务不受影响");
@@ -321,8 +326,17 @@ const server = new GuiServer({
 const taskScheduler = new TaskScheduler(
   config.tasks ?? [],
   {
-    runSchedule: (prompt, task) =>
-      runner.run(
+    runSchedule: async (prompt, task) => {
+      if (task.dreaming) {
+        try {
+          const prepared = await prepareDreamingPrompt(root, prompt);
+          prompt = prepared.prompt;
+          log(`[tasks] ${task.name} dreaming 完成：${prepared.candidates} 条待整理纠错，报告 ${prepared.report}`);
+        } catch (error) {
+          return { ok: false, text: `dreaming 未完成，本轮未进入记忆整理。${error instanceof Error ? error.message : String(error)}` };
+        }
+      }
+      return runner.run(
         `[定时任务] 以下是预先设置并已授权的定时任务，直接执行。\n注意：你的输出会被系统直接发出去，直接输出内容即可。\n${prompt}`,
         {
           model: currentModelSpec(),
@@ -332,7 +346,8 @@ const taskScheduler = new TaskScheduler(
             if (e.kind === "tool_start") log(`[tasks] 工具 ${e.name}`);
           },
         },
-      ),
+      );
+    },
     sendTo: async (text) => {
       const { text: body, images } = resolveImages(redactSensitive(text));
       const msg = store.append({
