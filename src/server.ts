@@ -37,7 +37,7 @@ export interface ServerDeps {
   token?: string;
   log: (...args: unknown[]) => void;
   /** 收到用户消息：由主程序接过去跑 pi，过程中通过 broadcast 推进度 */
-  onMessage: (input: { text: string; uploadPaths: string[] }) => void;
+  onMessage: (input: { text: string; quote?: string; uploadPaths: string[] }) => void;
   /** 外部入口（TG bridge 等）发来的消息：同步等待回复文本返回 */
   onExternal: (input: { text: string }) => Promise<string>;
   onAbort: () => void;
@@ -257,12 +257,18 @@ export class GuiServer {
 
   private conversationInput(body: Record<string, unknown>): ConversationInput {
     if (body.text !== undefined && typeof body.text !== "string") throw new Error("text 必须是字符串");
+    if (body.quote !== undefined && typeof body.quote !== "string") throw new Error("quote 必须是字符串");
     if (body.uploads !== undefined && (!Array.isArray(body.uploads) || body.uploads.some((item) => typeof item !== "string"))) throw new Error("uploads 必须是字符串数组");
     if (body.idempotencyKey !== undefined && typeof body.idempotencyKey !== "string") throw new Error("idempotencyKey 必须是字符串");
     const text = (body.text as string | undefined ?? "").trim();
     const uploadPaths = body.uploads as string[] | undefined ?? [];
     if (!text && !uploadPaths.length) throw new Error("消息为空");
-    return { text, uploadPaths, ...(body.source === undefined ? {} : { source: normalizeSource(body.source) }), ...(body.idempotencyKey === undefined ? {} : { idempotencyKey: body.idempotencyKey as string }) };
+    return {
+      text, uploadPaths,
+      ...(body.quote === undefined ? {} : { quote: body.quote }),
+      ...(body.source === undefined ? {} : { source: normalizeSource(body.source) }),
+      ...(body.idempotencyKey === undefined ? {} : { idempotencyKey: body.idempotencyKey as string }),
+    };
   }
 
   private async backgroundApi(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
@@ -453,6 +459,6 @@ export class GuiServer {
       return this.json(res, { ok: true, requestId: request.id, status: request.status }, 202);
     }
     this.json(res, { ok: true });
-    this.deps.onMessage({ text: input.text, uploadPaths: input.uploadPaths ?? [] });
+    this.deps.onMessage({ text: input.text, ...(input.quote === undefined ? {} : { quote: input.quote }), uploadPaths: input.uploadPaths ?? [] });
   }
 }

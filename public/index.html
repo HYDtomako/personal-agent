@@ -147,6 +147,15 @@
     white-space: pre;
   }
   .bubble img { max-width: 100%; border-radius: 8px; margin-top: 6px; display: block; }
+  .quote-text {
+    margin: 0; min-width: 0; border-left: 2px solid var(--accent); padding-left: 9px;
+    color: var(--fg-dim); font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere;
+  }
+  .bubble .quote-text { margin-bottom: 9px; }
+  #quoteSelection {
+    position: fixed; z-index: 2; padding: 5px 9px; font-size: 13px;
+    background: var(--bg-soft); border-color: var(--accent); box-shadow: 0 3px 12px #0006;
+  }
 
   .tools { margin: 6px 0 0; display: flex; flex-direction: column; gap: 4px; }
   .toolgroup { display: flex; flex-direction: column; gap: 4px; }
@@ -193,6 +202,11 @@
   #composer { flex: 0 0 auto; border-top: 1px solid var(--line); background: var(--bg-soft); padding: 10px 16px 14px; }
   .composer-inner { max-width: 880px; margin: 0 auto; display: flex; flex-direction: column; gap: 8px; }
   .composer-row { display: flex; gap: 8px; align-items: flex-end; }
+  #quoteDraft { display: flex; align-items: center; gap: 8px; }
+  #quoteDraft .quote-text {
+    flex: 1; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden;
+  }
+  #quoteRemove { padding: 0 8px; font-size: 17px; }
   textarea {
     flex: 1 1 auto; resize: none; min-height: 44px; max-height: 220px;
     background: var(--bg); color: var(--fg);
@@ -255,9 +269,14 @@
 </section>
 
 <div id="list"></div>
+<button type="button" id="quoteSelection" hidden>引用到对话</button>
 
 <div id="composer">
   <div class="composer-inner">
+    <div id="quoteDraft" aria-label="待发送的引用" role="group" hidden>
+      <blockquote id="quotePreview" class="quote-text"></blockquote>
+      <button type="button" id="quoteRemove" aria-label="移除引用" title="移除引用">×</button>
+    </div>
     <div class="chips" id="chips"></div>
     <div class="composer-row">
       <textarea id="ta" rows="1" placeholder="说点什么…（Enter 发送，Shift+Enter 换行）"></textarea>
@@ -312,8 +331,13 @@ const metaEl = document.getElementById('meta');
 const hintEl = document.getElementById('hint');
 const chipsEl = document.getElementById('chips');
 const newChatBtn = document.getElementById('newChat');
+const quoteSelection = document.getElementById('quoteSelection');
+const quoteDraft = document.getElementById('quoteDraft');
+const quotePreview = document.getElementById('quotePreview');
+const quoteRemove = document.getElementById('quoteRemove');
 
 let pending = [];          // 待发送的上传文件（服务端路径）
+let pendingQuote = '';
 let streaming = null;      // 当前 PA 回复，包含 requestId；后台通知不触碰它
 let busy = false;          // 只表示当前 PA 正在处理，不锁聊天输入
 let submitting = false;    // 只锁一次 /api/send 的 HTTP 提交
@@ -763,7 +787,14 @@ function renderMessage(m, beforeRow = null) {
 
   const bubble = document.createElement('div');
   bubble.className = 'bubble';
+  bubble.dataset.quotable = '';
   bubble.innerHTML = renderText(m.text || '');
+  if (m.quote) {
+    const quote = document.createElement('blockquote');
+    quote.className = 'quote-text';
+    quote.textContent = m.quote;
+    bubble.prepend(quote);
+  }
   row.appendChild(bubble);
 
   const meta = m.meta || {};
@@ -821,6 +852,56 @@ function renderChips() {
     chipsEl.appendChild(c);
   });
 }
+
+// ── 引用消息中的选中文字 ──
+function readQuoteSelection() {
+  const selection = window.getSelection();
+  if (submitting || selection?.rangeCount !== 1 || selection.isCollapsed) return null;
+  const range = selection.getRangeAt(0);
+  const node = range.commonAncestorContainer;
+  const element = node instanceof Element ? node : node.parentElement;
+  if (!element?.closest('#list .bubble[data-quotable]')) return null;
+  const text = selection.toString();
+  return text.trim() ? { selection, range, text } : null;
+}
+
+function positionQuoteSelection() {
+  const selected = readQuoteSelection();
+  const bounds = list.getBoundingClientRect();
+  const rect = selected && [...selected.range.getClientRects()].find((part) =>
+    part.width > 0 && part.bottom > bounds.top && part.top < bounds.bottom
+    && part.right > bounds.left && part.left < bounds.right);
+  quoteSelection.hidden = !rect;
+  if (!rect) return;
+  const { offsetWidth, offsetHeight } = quoteSelection;
+  const above = rect.top - offsetHeight - 6;
+  const top = above >= bounds.top ? above : rect.bottom + 6;
+  quoteSelection.style.top = `${Math.max(4, Math.min(top, innerHeight - offsetHeight - 4))}px`;
+  quoteSelection.style.left = `${Math.max(4, Math.min(rect.left, innerWidth - offsetWidth - 4))}px`;
+}
+
+function setQuote(text) {
+  pendingQuote = text;
+  quotePreview.textContent = text;
+  quoteDraft.hidden = !text;
+}
+
+document.addEventListener('selectionchange', positionQuoteSelection);
+list.addEventListener('scroll', positionQuoteSelection, true);
+window.addEventListener('resize', positionQuoteSelection);
+quoteSelection.addEventListener('mousedown', (e) => e.preventDefault());
+quoteSelection.onclick = () => {
+  const selected = readQuoteSelection();
+  if (!selected) return;
+  setQuote(selected.text);
+  selected.selection.removeAllRanges();
+  quoteSelection.hidden = true;
+  ta.focus({ preventScroll: true });
+};
+quoteRemove.onclick = () => {
+  setQuote('');
+  ta.focus({ preventScroll: true });
+};
 
 // ── 事件流 ──
 function findStream(requestId) {
@@ -915,6 +996,8 @@ function connect() {
   // 新对话：只重置聊天，后台编码任务及其面板不受影响。
   es.addEventListener('reset', () => {
     ++historyEpoch;   // 丢弃 reset 前尚未返回的历史请求。
+    setQuote('');
+    quoteSelection.hidden = true;
     streaming = null;
     foregroundStreams.clear();
     finishedRequests.clear();
@@ -972,7 +1055,10 @@ async function send() {
   if (submitting || (!text && pending.length === 0)) return;
   const attachments = pending.slice();
   const uploads = attachments.map((p) => p.path);
+  const quote = pendingQuote || undefined;
   submitting = true; // 在任何 await 之前加锁，避免双击 / 连续 Enter 重复提交。
+  quoteSelection.hidden = true;
+  quoteRemove.disabled = true;
   pending = [];
   renderChips();
   ta.value = '';
@@ -981,12 +1067,13 @@ async function send() {
   sendFailureHint = '';
   updateSend();
   try {
-    // PA 忙碌时照常提交，排队由服务端负责；请求体保持原合同。
+    // PA 忙碌时照常提交，排队由服务端负责。
     await apiResult('/api/send', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ text, uploads }),
+      body: JSON.stringify({ text, uploads, quote }),
     });
+    setQuote('');
   } catch (err) {
     // 恢复原草稿和附件，同时保留 HTTP 等待期间新输入 / 新上传的内容。
     const newerDraft = ta.value;
@@ -995,10 +1082,12 @@ async function send() {
     renderChips();
     ta.style.height = 'auto';
     ta.style.height = Math.min(ta.scrollHeight, 220) + 'px';
-    sendFailureHint = '发送失败：' + err.message + '。草稿和附件已恢复，请确认后重试。';
+    sendFailureHint = '发送失败：' + err.message + '。草稿已保留，请确认后重试。';
     hintEl.textContent = sendFailureHint;
   } finally {
     submitting = false;
+    quoteRemove.disabled = false;
+    positionQuoteSelection();
     updateSend();
   }
 }

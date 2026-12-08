@@ -529,7 +529,7 @@ syncBuiltinESMExports();
 
     await check("真实 main 串接 request → PiRunner(JSONL/PI_REQUEST_ID) → outbox/chatstore，未启动任何 CA", async () => {
       const source = { channel: "telegram", chatId: "-1009876543210", threadId: 17 };
-      const input = { text: "隔离烟测普通聊天：你好，请回复这条消息。", source, idempotencyKey: "fixture-normal-chat" };
+      const input = { text: "隔离烟测：这段是什么意思？", quote: "引文 🐈\n    const n = 1;", source, idempotencyKey: "fixture-normal-chat" };
       const response = await api("/api/requests", { method: "POST", body: input });
       const accepted = expectStatus(response, 202, "fixture POST request").request;
       assert(response.elapsedMs < FAST_MS, `真实 main 接收用了 ${response.elapsedMs.toFixed(1)}ms`);
@@ -552,7 +552,9 @@ syncBuiltinESMExports();
       assert(Array.isArray(historyResponse.body));
       const history = historyResponse.body;
       assert.equal(history.length, 2, JSON.stringify(history));
-      assert.equal(history.find((record) => record.id === `user:${accepted.id}`)?.text, input.text);
+      const userMessage = history.find((record) => record.id === `user:${accepted.id}`);
+      assert.equal(userMessage?.text, input.text);
+      assert.equal(userMessage?.quote, input.quote);
       assert.equal(history.find((record) => record.id === notificationId)?.text, expectedReply);
       for (const record of history) assert.equal(record.meta.requestId, accepted.id);
 
@@ -561,6 +563,7 @@ syncBuiltinESMExports();
       assert.equal(retried.status, "completed");
       const invocations = jsonLines(callsFile);
       assert.equal(invocations.length, 1, "幂等重试不能再次 spawn fakePi");
+      assert(invocations[0].args.at(-1).includes(`> 引文 🐈\n>     const n = 1;\n\n本轮消息：\n${input.text}`));
       assert.equal(invocations[0].requestId, accepted.id);
       assert.equal(path.resolve(invocations[0].cwd), path.join(root, "workspace"));
       const sessionIndex = invocations[0].args.indexOf("--session");

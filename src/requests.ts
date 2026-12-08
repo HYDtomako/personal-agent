@@ -5,6 +5,7 @@ import { normalizeSource, type ReplySource } from "./protocol.ts";
 
 export interface ConversationInput {
   text: string;
+  quote?: string;
   uploadPaths?: string[];
   source?: ReplySource;
   idempotencyKey?: string;
@@ -19,6 +20,7 @@ export interface ConversationResult {
 export interface ConversationRequest {
   id: string;
   text: string;
+  quote?: string;
   uploadPaths: string[];
   source: ReplySource;
   idempotencyKey?: string;
@@ -50,7 +52,7 @@ const SETTLEMENT_CONCURRENCY = 4;
 const RETRY_MS = 1000;
 const TERMINAL = new Set(["completed", "failed", "cancelled"]);
 
-type NormalizedInput = Required<Pick<ConversationInput, "text" | "uploadPaths" | "source">> & Pick<ConversationInput, "idempotencyKey">;
+type NormalizedInput = Required<Pick<ConversationInput, "text" | "uploadPaths" | "source">> & Pick<ConversationInput, "quote" | "idempotencyKey">;
 type Waiter = { resolve: (request: ConversationRequest) => void; reject: (error: Error) => void };
 
 function object(value: unknown): value is Record<string, unknown> {
@@ -71,6 +73,10 @@ function errorText(error: unknown): string {
 function normalizeInput(input: ConversationInput): NormalizedInput {
   if (!object(input) || typeof input.text !== "string") throw new Error("请求 text 必须是字符串");
   if (input.text.length > 200_000 || input.text.includes("\0")) throw new Error("请求 text 超长（最多 200000 字符）或包含空字节");
+  const quote = input.quote;
+  if (quote !== undefined && (typeof quote !== "string" || quote.length > 200_000 || quote.includes("\0") || !quote.trim())) {
+    throw new Error("quote 必须是非空字符串（最多 200000 字符），且不能包含空字节");
+  }
   const uploads = input.uploadPaths === undefined ? [] : input.uploadPaths;
   if (!Array.isArray(uploads) || uploads.length > 64 || [...uploads].some((p) => typeof p !== "string" || !p.trim() || p.length > 4096 || p.includes("\0"))) {
     throw new Error("uploadPaths 必须是最多 64 个非空路径，每个最多 4096 字符");
@@ -82,6 +88,7 @@ function normalizeInput(input: ConversationInput): NormalizedInput {
   }
   return {
     text: input.text,
+    ...(quote === undefined ? {} : { quote }),
     uploadPaths: [...uploads],
     source: normalizeSource(input.source),
     ...(input.idempotencyKey === undefined ? {} : { idempotencyKey: input.idempotencyKey }),
@@ -89,7 +96,8 @@ function normalizeInput(input: ConversationInput): NormalizedInput {
 }
 
 function samePayload(a: NormalizedInput, b: NormalizedInput): boolean {
-  return a.text === b.text && JSON.stringify(a.uploadPaths) === JSON.stringify(b.uploadPaths) && JSON.stringify(a.source) === JSON.stringify(b.source);
+  return a.text === b.text && a.quote === b.quote
+    && JSON.stringify(a.uploadPaths) === JSON.stringify(b.uploadPaths) && JSON.stringify(a.source) === JSON.stringify(b.source);
 }
 
 function normalizeResult(value: ConversationResult): ConversationResult {

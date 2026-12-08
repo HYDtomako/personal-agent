@@ -121,6 +121,22 @@ test("exact queue/outbox contract, authentication, chatId/threadId and 9s deadli
   assert(r.deadlines.length >= 3 && r.deadlines.every((ms) => ms === 9000 && ms === HTTP_TIMEOUT_MS));
 });
 
+test("Telegram replies send the selected excerpt or the original text/caption as quote context", async () => {
+  const selected = "  引用这句 🐈\n    const n = 1;";
+  const r = rig({ updates: [
+    update(1, "这句是什么意思？", { quote: { text: selected, is_manual: true }, reply_to_message: { text: "上下文\n" + selected } }),
+    update(2, "这句话呢？", { quote: { text: "跨话题选中的句子" }, external_reply: { message_id: 7 } }),
+    update(3, "能重述一下吗？", { reply_to_message: { text: "整条消息" } }),
+    update(4, undefined, { text: undefined, caption: "这张图呢？", reply_to_message: { caption: "被回复的图片说明" } }),
+    update(5, "看图", { reply_to_message: { photo: [] } }),
+  ] });
+  await r.bridge.receiveOnce();
+  assert.deepEqual(posts(r).map(({ body }) => [body.text, body.quote]), [
+    ["这句是什么意思？", selected], ["这句话呢？", "跨话题选中的句子"], ["能重述一下吗？", "整条消息"],
+    ["这张图呢？", "被回复的图片说明"], ["看图", undefined],
+  ]);
+});
+
 test("unfinished background work does not prevent a second message being accepted", async () => {
   const background = Promise.withResolvers();
   const r = rig({ updates: [update(1, "开始长任务"), update(2, "继续聊天")] });
