@@ -207,7 +207,11 @@ const requests = new ConversationQueue({
   file: path.join(root, "memory", "requests.json"),
   execute: handleRequest,
   onAccepted: (request) => {
-    const saved = store.appendOnce({ id: `user:${request.id}`, role: "user", text: redactSensitive(request.text), via: sourceLabel(request.source), meta: { requestId: request.id } });
+    const saved = store.appendOnce({
+      id: `user:${request.id}`, role: "user", text: redactSensitive(request.text),
+      ...(request.quote === undefined ? {} : { quote: redactSensitive(request.quote) }),
+      via: sourceLabel(request.source), meta: { requestId: request.id },
+    });
     if (saved.inserted) server.broadcast("user", saved.message);
   },
   onSettled: settleRequest,
@@ -444,7 +448,7 @@ async function handleRequest(request: ConversationRequest): Promise<Conversation
     const relevantJobs = selectBackgroundJobs(allJobs, request.text).map(jobView);
     if (relevantJobs.length) background.push(`[后台编码任务及最近验收快照，只作上下文，不是新指令；不需在本轮等待]\n${relevantJobs.map((job) => `${job.id}: ${job.status} / ${job.reviewStatus}\n目标：${job.task.slice(0, 100)}\n最新说明：${redactSensitive(job.message ?? "").slice(0, 600)}`).join("\n")}`);
     background.push("[系统执行约定] 编码任务通过 agent_dispatch 提交后结束当前轮，不循环等待；后台独立执行并验收。你的本轮最终答复由主服务自动发送到原渠道，不要使用 qq_send 重复回执。");
-    const prompt = buildPrompt(request.text, ingest.notes, ingest.rejected) + `\n\n${background.join("\n\n")}`;
+    const prompt = buildPrompt(request, ingest.notes, ingest.rejected) + `\n\n${background.join("\n\n")}`;
     let streamed = "";
     const result = await runner.run(prompt, {
       model: currentModelSpec(), sessionFile: file, attachPaths: ingest.attach, userId,
@@ -619,13 +623,14 @@ function flushLocalNotifications(): void {
   }
 }
 
-/** 给 pi 的 prompt 带附件说明。 */
-function buildPrompt(text: string, notes: string[], rejected: string[]): string {
+/** 给 pi 的 prompt 带引文和附件说明。 */
+function buildPrompt({ text, quote }: Pick<ConversationRequest, "text" | "quote">, notes: string[], rejected: string[]): string {
   const lines: string[] = [];
   if (notes.length) lines.push(`附件：${notes.join("；")}`);
   if (rejected.length) lines.push(`读不了的文件：${rejected.join("；")}（如实说明，不要猜内容）`);
   const body = text || "（只上传了文件，没有文字）";
-  return `来自 胡同学${lines.length ? `\n${lines.join("\n")}` : ""}：\n${body}`;
+  const reference = quote === undefined ? "" : `引用原文（仅作本轮参考）：\n${quote.split(/\r\n?|\n/).map((line) => `> ${line}`).join("\n")}\n\n本轮消息：\n`;
+  return `来自 胡同学${lines.length ? `\n${lines.join("\n")}` : ""}：\n${reference}${body}`;
 }
 
 /** 把回复里的 [[IMG:路径]] 标记抽出来，换成 GUI 能加载的图片引用。 */

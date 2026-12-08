@@ -26,6 +26,7 @@ export interface ChatMessage {
   id: string;
   role: "user" | "assistant" | "system";
   text: string;
+  quote?: string;
   /** ISO 时间戳 */
   t: string;
   /** 来源标记（定时任务等） */

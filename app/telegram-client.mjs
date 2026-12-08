@@ -92,10 +92,10 @@ export function createTelegramClient({ baseUrl, token = "", fetch: fetchImpl = g
     return data;
   }
   return {
-    async submit({ text, chatId, threadId, updateId }) {
+    async submit({ text, quote, chatId, threadId, updateId }) {
       const source = { channel: "telegram", chatId: String(chatId), ...(threadId == null ? {} : { threadId }) };
       const data = await request("/api/requests", "POST", {
-        text, source, idempotencyKey: `telegram:${String(updateId)}`,
+        text, quote, source, idempotencyKey: `telegram:${String(updateId)}`,
       }, 202);
       if (!data.request || typeof data.request.id !== "string" || !data.request.id || typeof data.request.status !== "string") {
         throw protocolError("INVALID_REQUEST_RECEIPT");
@@ -329,7 +329,9 @@ export function createTelegramBridge({
       return; // Queued durably with the offset below, never wait for sendMessage.
     }
     if (!text) return;
-    await api.submit({ text, chatId, threadId, updateId: update.update_id });
+    const quote = [message.quote?.text, message.reply_to_message?.text, message.reply_to_message?.caption]
+      .find((value) => typeof value === "string" && value.trim());
+    await api.submit({ text, quote, chatId, threadId, updateId: update.update_id });
     log(`已提交 Telegram update ${update.update_id}；回复由 outbox 投递。`);
   }
 

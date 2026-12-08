@@ -162,13 +162,13 @@ try {
       assert.throws(() => q.submit(input));
     }
     assert.equal(q.list().length, 0);
-    const payload = { text: "same", source: { channel: "gui" }, idempotencyKey: "request-key" };
+    const payload = { text: "same", quote: "  引文\n第二行", source: { channel: "gui" }, idempotencyKey: "request-key" };
     const a = q.submit(payload);
     const b = q.submit({ text: "", uploadPaths: ["attachment.pdf"] });
     assert.equal(q.submit({ ...payload, uploadPaths: [] }).id, a.id, "满队列时依然允许同请求重试");
     assert.equal(accepted, 2);
     assert.throws(() => q.submit({ text: "overflow" }), /已满/);
-    for (const changes of [{ text: "different" }, { uploadPaths: ["different.txt"] }, { source: { channel: "qq", target: "group:8" } }]) {
+    for (const changes of [{ text: "different" }, { quote: "different" }, { uploadPaths: ["different.txt"] }, { source: { channel: "qq", target: "group:8" } }]) {
       assert.throws(() => q.submit({ ...payload, ...changes }), /冲突/);
     }
     q.start();
