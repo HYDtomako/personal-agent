@@ -7,7 +7,7 @@ import path from "node:path";
 import { syncBuiltinESMExports } from "node:module";
 import { mock } from "node:test";
 import { DelegationManager, selectBackgroundJobs } from "../src/delegations.ts";
-import { HerdrAdapter } from "../src/herdr.ts";
+import { AgentStartupError, HerdrAdapter } from "../src/herdr.ts";
 
 // Real wall time only flushes promises/timers. All CA execution clocks are controllable.
 const delay = (ms = 15) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -148,10 +148,11 @@ function mockHerdrUi({ frames, gitRoot, gitFailure = false, onStart, onRead, onE
     child.stderr = new EventEmitter();
     child.kill = () => true;
     const finish = (error) => queueMicrotask(() => {
-      child.stdout.emit("data", Buffer.from(error ? JSON.stringify({ error: { message: error.message } }) : stdout));
+      child.stdout.emit("data", Buffer.from(error ? JSON.stringify({ error: { code: error.code, message: error.message } }) : stdout));
       child.emit("close", error ? 1 : code);
     });
-    const gate = args[0] === "agent" && args[1] === "start" ? startGate : args[0] === "pane" && args[1] === "read" ? readGate : undefined;
+    const gate = args[0] === "agent" && args[1] === "start" ? startGate
+      : args[0] === "pane" && args[1] === "read" && !args.includes("visible") ? readGate : undefined;
     if (gate) void gate.promise.then(() => finish(), (error) => finish(error));
     else finish();
     return child;
@@ -160,6 +161,7 @@ function mockHerdrUi({ frames, gitRoot, gitFailure = false, onStart, onRead, onE
   return { calls, get reads() { return reads; } };
 }
 const KIMI_READY = "Welcome to Kimi Code\nNo session yet\n>\nNever Ask DeepSeek V4.1 Flash context 0%";
+const CODEX_TRUST = "Folder access\n  D:\\example-project\n\n  Trust this folder? Codex can read, edit, and run files here.\n\n› 1. Trust and continue\n  2. Quit";
 const source = { channel: "telegram", chatId: "42", threadId: 3 };
 const roots = [];
 const managers = [];
@@ -362,6 +364,30 @@ try {
     assert.equal(f.manager.get(job.paneId), undefined);
     assert.equal(f.manager.get(job.id).id, job.id);
     await assert.rejects(() => f.manager.reply(job.id, "again"), /不能复活/);
+  });
+
+  await check("各执行器的启动阻塞在关闭前落盘，终态通知写明原因或证据位置", async () => {
+    for (const [worker, frame, blocker, hint] of [
+      ["codex", CODEX_TRUST, "folder-trust", /目录信任/],
+      ["claude", "Welcome to Claude Code\nPlease run /login", "authentication", /登录或检查 API 凭据/],
+      ["opencode", "Unfamiliar startup screen", "unidentified", /尚未识别具体原因.*查看终端画面和启动错误/],
+    ]) {
+      const f = fixture({ deliveryMode: "direct" });
+      f.adapter.onStart = () => { throw new AgentStartupError(new Error("blocked"), frame); };
+      f.manager.start();
+      const job = await terminal(f, f.submit(f.a, { worker }), "failed");
+      assert.equal(job.startupBlocker, blocker);
+      assert.equal(job.launchPhase, "starting_agent");
+      assert.match(job.message, /指令尚未发出/);
+      assert(job.message.includes(worker));
+      assert.match(job.message, hint);
+      if (blocker === "folder-trust") assert(job.message.includes(f.a));
+      assert.equal(f.adapter.count("prompt"), 0);
+      assert.equal(f.adapter.count("close"), 1);
+      assert.equal(f.events[0].job.message, job.message);
+      assert.equal(f.manager.read(job.id), `${frame}\n\n启动错误：blocked`);
+      assert.equal(reopen(f).get(job.id).startupBlocker, blocker);
+    }
   });
 
   await check("执行trace逐条记录created/state/terminal，可解析且不含输出快照", async () => {
@@ -673,6 +699,8 @@ try {
     await delay(20);
     await f.advance(35_000);
     assert.equal(f.manager.get(job.id).status, "needs_attention");
+    assert.match(f.manager.get(job.id).message, /等待审批.*查看缓存输出/);
+    assert.match(f.events.find((event) => event.event === "attention").job.message, /等待审批/);
     assert.equal(f.adapter.count("close"), 0);
     f.adapter.agents.get(job.name).agent_status = "working";
     f.adapter.outputs.set(job.paneId, "continuing normally");
@@ -874,6 +902,35 @@ try {
     assert(calls.some((call) => JSON.stringify(call.args) === JSON.stringify(["workspace", "close", "mock-workspace"])));
     assert(!calls.some((call) => call.args[0] === "server"));
   });
+  await check("各 CLI 启动受阻、报错或超时都尝试读取当前画面，无自动确认或重新投递", async () => {
+    for (const [worker, frame, code, blocker, state] of [
+      ["codex", CODEX_TRUST, "agent_not_ready", "folder-trust", "blocked"],
+      ["claude", "Quick safety check\n❯ 1. Yes, I trust this folder", "agent_not_ready", "folder-trust", "blocked"],
+      ["claude", "Welcome to Claude Code\nPlease run /login", "agent_not_ready", "authentication", "blocked"],
+      ["kimi", "Model kimi-code is not configured", "agent_not_ready", "model-config", "blocked"],
+      ["opencode", "Unfamiliar startup screen", "agent_not_ready", "unidentified", "blocked"],
+      ["opencode", "Executable exited with status 1", "unfamiliar_startup_error", "unidentified", "failed"],
+      ["qwen", "Loading", "timeout", "timeout", "timed-out"],
+    ]) {
+      const startGate = deferred();
+      const fake = mockHerdrUi({ frames: [frame], startGate });
+      const adapter = new HerdrAdapter({ executable: "SELFTEST-HERDR" });
+      const start = adapter.startAgent({ name: "mock-agent", worker, paneId: "mock-pane" });
+      const expected = assert.rejects(start, (error) => {
+        assert(error instanceof AgentStartupError);
+        assert.equal(error.blocker, blocker);
+        assert.equal(error.state, state);
+        assert.equal(error.screen, frame);
+        assert.match(error.message, /startup failed/);
+        return true;
+      });
+      startGate.reject(Object.assign(new Error("startup failed"), { code }));
+      await expected;
+      assert.equal(fake.calls.filter((call) => call.args[0] === "agent" && call.args[1] === "start").length, 1);
+      assert.equal(fake.calls.filter((call) => call.args[0] === "pane" && call.args.includes("visible")).length, 1);
+      assert(!fake.calls.some((call) => ["send-keys", "prompt"].includes(call.args[1])));
+    }
+  });
   await check("Kimi start成功不代表UI已挂载：空shell/缺footer均等待，两次稳定界面后才prompt", async () => {
     const ready = "Welcome to Kimi Code\nNo session yet—one will be created on your first message\n╭────────╮\n│ >      │\n╰────────╯\nNever Ask DeepSeek V4.1 Flash context 0%";
     const frames = ["", "PS D:\\fake> kimi --auto", "Welcome to Kimi Code\nNever Ask", ready, ready];
@@ -1043,7 +1100,7 @@ try {
       readGate.resolve();
       await delay(35);
       assert.equal(fake.calls.filter((call) => ["send-keys", "prompt"].includes(call.args[1])).length, 0);
-      assert.equal(fake.reads, 1);
+      assert.equal(fake.reads, 2, "诊断只增加一次不按键的可见画面读取");
       assert.deepEqual(unhandled, []);
     } finally {
       startGate.resolve(); readGate.resolve();

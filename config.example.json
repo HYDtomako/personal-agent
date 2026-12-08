@@ -15,7 +15,8 @@
     "pollIntervalMs": 5000,
     "startupTimeoutMs": 120000,
     "maxConcurrent": 2,
-    "reviewTimeoutMs": 180000
+    "reviewTimeoutMs": 180000,
+    "noticeTimeoutMs": 45000
   },
   "gui": {
     "host": "127.0.0.1",

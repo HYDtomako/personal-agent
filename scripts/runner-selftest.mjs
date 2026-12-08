@@ -26,6 +26,21 @@ test("execution budgets validate positive values and explicit zero without break
   assert.equal(loadConfig(file).agent.maxToolCalls, 0);
 });
 
+test("notice timeout accepts positive timer durations independently of review timeout", (t) => {
+  const { root } = temporary(t);
+  const file = path.join(root, "config.json");
+  const save = (noticeTimeoutMs) => writeFileSync(file, JSON.stringify({
+    agent: { userId: "fixture" }, pi: { command: "node", args: [] },
+    delegations: { reviewTimeoutMs: 8_000, noticeTimeoutMs },
+  }));
+  save(75_000);
+  assert.equal(loadConfig(file).delegations.noticeTimeoutMs, 75_000);
+  for (const value of [0, -1, 1.5, 2_147_483_648]) {
+    save(value);
+    assert.throws(() => loadConfig(file), /delegations\.noticeTimeoutMs/);
+  }
+});
+
 test("event replay accumulates every model call and cache usage, deduplicates message IDs and measures first text", () => {
   const monitor = new ExecutionMonitor({}, 0);
   monitor.observe({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "你好" } }, 12);

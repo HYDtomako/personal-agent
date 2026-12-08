@@ -38,6 +38,50 @@ const CURRENT = process.env.HERDR_EXE?.trim()
 const OUTPUT_LIMIT = 2 * 1024 * 1024;
 const MCP_AUTH_REQUIRED = "检测到项目MCP，需要另行明确授权，未自动启用";
 class UnsafeKimiProjectError extends Error {}
+
+class HerdrCommandError extends Error {
+  readonly code: unknown;
+
+  constructor(message: string, code: unknown) {
+    super(message);
+    this.code = code;
+  }
+}
+
+export const agentBlockerHints = {
+  "folder-trust": "执行器提示需要确认目录信任",
+  approval: "执行器提示有操作正在等待审批",
+  authentication: "执行器提示需要登录或检查 API 凭据",
+  "model-config": "执行器提示所选模型未配置",
+  subscription: "执行器提示订阅或访问权限有问题",
+  balance: "执行器提示模型 API 账户余额不足",
+  "hook-trust": "执行器提示需要审查项目 Hooks",
+} as const;
+
+export function classifyAgentBlocker(text: string): keyof typeof agentBlockerHints | undefined {
+  if (/^[\s│┃]*(?:[›❯>]\s*)?(?:\d+\.\s*)?(?:Yes, I )?Trust this (?:folder|directory)(?:\?|[.!]?[\t │┃]*$)/im.test(text)) return "folder-trust";
+  if (/hooks need review|review (?:these|project) hooks/i.test(text)) return "hook-trust";
+  if (/approval required|awaiting (?:approval|permission)|Run this command\?|Apply these edits\?|是否允许|等待授权/i.test(text)) return "approval";
+  if (/authentication (?:failed|required)|provider\.auth_error|not logged in|please (?:log|sign) in|please run \/login|invalid api key|请先登录/i.test(text)) return "authentication";
+  if (/\bModel\b[^\r\n]{0,240}\bis not configured\b/i.test(text)) return "model-config";
+  if (/\b403\b/.test(text) && /\bsubscription\b/i.test(text) && /\bKimi\s+Code\b/i.test(text)) return "subscription";
+  if (/\binsufficient[_ ]balance\b|模型.{0,20}余额不足/i.test(text)) return "balance";
+  return undefined;
+}
+
+export class AgentStartupError extends Error {
+  readonly blocker: keyof typeof agentBlockerHints | "timeout" | "unidentified";
+  readonly screen: string;
+  readonly state: "blocked" | "failed" | "timed-out";
+
+  constructor(error: Error, screen: string, state: AgentStartupError["state"] = "blocked") {
+    super(error.message, { cause: error });
+    this.state = state;
+    this.screen = screen.slice(-4000);
+    this.blocker = classifyAgentBlocker(this.screen) ?? classifyAgentBlocker(error.message) ?? (state === "timed-out" ? "timeout" : "unidentified");
+  }
+}
+
 function normalizedDirectory(value: string): string {
   const normalized = path.normalize(path.resolve(value));
   const withoutTrailing = normalized.length > path.parse(normalized).root.length ? normalized.replace(/[\\/]+$/, "") : normalized;
@@ -59,7 +103,7 @@ function checked(result: CliResult): Record<string, any> | undefined {
   const json = jsonOutput(result.stdout) ?? jsonOutput(result.stderr);
   if (result.code !== 0 || json?.error) {
     const detail = json?.error?.message ?? json?.error?.code ?? (result.stderr.trim() || result.stdout.trim());
-    throw new Error(`herdr: ${String(detail || `exit ${result.code}`).slice(-3000)}`);
+    throw new HerdrCommandError(`herdr: ${String(detail || `exit ${result.code}`).slice(-3000)}`, json?.error?.code);
   }
   return json;
 }
@@ -159,16 +203,20 @@ export class HerdrAdapter implements HerdrAdapterLike {
     // Kimi's --yolo still prompts. --auto is the explicitly authorised mode.
     if (input.worker === "kimi") args.push("--", "--auto");
     const started = this.run(args, 80_000).then((result) => { checked(result); });
-    if (input.worker !== "kimi") { await started; return; }
-    const controller = new AbortController();
+    const controller = input.worker === "kimi" ? new AbortController() : undefined;
     try {
       // herdr may keep its start RPC pending until Trust is dismissed. Supervise
       // the UI concurrently, but never permit a prompt until BOTH have succeeded.
-      // Promise.all installs rejection handlers on both, including a late failure.
-      await Promise.all([started, this.waitForKimiUi(input.paneId, controller.signal, input.cwd, safeCwd)]);
+      if (controller) await Promise.all([started, this.waitForKimiUi(input.paneId, controller.signal, input.cwd, safeCwd)]);
+      else await started;
     } catch (error) {
-      controller.abort(error);
-      throw error;
+      controller?.abort(error);
+      if (error instanceof AgentStartupError || error instanceof UnsafeKimiProjectError) throw error;
+      const cause = error instanceof Error ? error : new Error(String(error));
+      const code = error instanceof HerdrCommandError ? error.code : undefined;
+      const state = code === "agent_not_ready" ? "blocked" : code === "timeout" ? "timed-out" : "failed";
+      const screen = await this.readPaneWithTimeout(input.paneId, 40, 3000, "visible").catch(() => "");
+      throw new AgentStartupError(cause, screen, state);
     }
   }
 
@@ -244,12 +292,14 @@ export class HerdrAdapter implements HerdrAdapterLike {
     const deadline = Date.now() + 30_000;
     let previousReady: string | undefined;
     let trustSent = false;
+    let screen = "";
     while (Date.now() < deadline) {
       signal.throwIfAborted();
       try {
         const text = (await this.readPaneWithTimeout(paneId, 100, Math.min(5000, Math.max(1, deadline - Date.now()))))
           .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "").replace(/\r/g, "").trim();
         signal.throwIfAborted();
+        screen = text;
         const ready = /Welcome\s+to\s+Kimi\s+Code/i.test(text)
           && /\bNever\s+Ask\b|完全自动/i.test(text)
           && /\bcontext\s*[:：]?\s*\d+(?:\.\d+)?\s*%|\d+(?:\.\d+)?\s*%\s*context\b/i.test(text);
@@ -269,6 +319,7 @@ export class HerdrAdapter implements HerdrAdapterLike {
         if (signal.aborted || error instanceof UnsafeKimiProjectError) throw error;
         // A transient read error breaks stability but may recover within the same deadline.
         previousReady = undefined;
+        screen = "";
       }
       const remaining = deadline - Date.now();
       if (remaining <= 0) break;
@@ -276,7 +327,7 @@ export class HerdrAdapter implements HerdrAdapterLike {
       signal.throwIfAborted();
     }
     signal.throwIfAborted();
-    throw new Error("Kimi 界面未在 30 秒内连续两次稳定就绪（Welcome to Kimi Code / Never Ask / context footer）；未发送任务");
+    throw new AgentStartupError(new Error("Kimi 界面未在 30 秒内连续两次稳定就绪，未发送任务"), screen, "timed-out");
   }
 
   async prompt(name: string, text: string): Promise<void> {
@@ -296,8 +347,8 @@ export class HerdrAdapter implements HerdrAdapterLike {
     return this.readPaneWithTimeout(paneId, lines, 20_000);
   }
 
-  private async readPaneWithTimeout(paneId: string, lines: number, timeoutMs: number): Promise<string> {
-    const result = await this.run(["pane", "read", paneId, "--source", "recent-unwrapped", "--lines", String(lines)], timeoutMs);
+  private async readPaneWithTimeout(paneId: string, lines: number, timeoutMs: number, source = "recent-unwrapped"): Promise<string> {
+    const result = await this.run(["pane", "read", paneId, "--source", source, "--lines", String(lines)], timeoutMs);
     const json = checked(result);
     const text = json?.result?.text ?? json?.result?.output ?? json?.result?.content;
     return (typeof text === "string" ? text : result.stdout).trim();

@@ -63,6 +63,8 @@ export interface AgentConfig {
     startupTimeoutMs?: number;
     maxConcurrent?: number;
     reviewTimeoutMs?: number;
+    /** 只限制模型转述回执的时间，默认 45000 毫秒。 */
+    noticeTimeoutMs?: number;
     qqBridgeDir?: string;
   };
   pi: {
@@ -136,8 +138,11 @@ export function loadConfig(path: string): AgentConfig {
   positive("notion.timeoutMs", cfg.notion?.timeoutMs);
   positive("notion.connectTimeoutMs", cfg.notion?.connectTimeoutMs);
   positive("memory.cacheTtlSeconds", cfg.memory?.cacheTtlSeconds);
-  for (const field of ["timeoutMs", "maxTimeoutMs", "idleWarningMs", "pollIntervalMs", "startupTimeoutMs", "maxConcurrent", "reviewTimeoutMs"] as const) {
+  for (const field of ["timeoutMs", "maxTimeoutMs", "idleWarningMs", "pollIntervalMs", "startupTimeoutMs", "maxConcurrent", "reviewTimeoutMs", "noticeTimeoutMs"] as const) {
     positive(`delegations.${field}`, cfg.delegations?.[field]);
+  }
+  if ((cfg.delegations?.noticeTimeoutMs ?? 0) > 2_147_483_647) {
+    throw new Error(`config ${path}: delegations.noticeTimeoutMs 超出计时器支持的范围`);
   }
   // 未显式设 timeoutMs 时不比较：默认 1h 由 DelegationManager 按 maxTimeoutMs 自动 clamp。
   if (cfg.delegations?.timeoutMs !== undefined && cfg.delegations.timeoutMs > (cfg.delegations.maxTimeoutMs ?? 14_400_000)) {

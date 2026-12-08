@@ -12,6 +12,7 @@ import { GuiServer } from "../src/server.ts";
 import { ConversationQueue } from "../src/requests.ts";
 import { NotificationStore } from "../src/notifications.ts";
 import { DelegationManager } from "../src/delegations.ts";
+import { jobNoticeId, jobNoticeReceipt } from "../src/job-notice-receipt.ts";
 
 // Only this script is added to the repository. Every store/config/fixture is owned
 // by this fresh temporary root; never import main.ts into the test process.
@@ -468,11 +469,30 @@ async function mainFixtureTests() {
   copyFileSync(path.join(projectRoot, "app", "runtime.mjs"), path.join(root, "app", "runtime.mjs"));
   const fakePi = path.join(root, "fake-pi.mjs");
   const callsFile = path.join(root, "fake-pi-calls.jsonl");
+  const modelNotice = "编译这次没跑过去，依赖没装齐。";
   writeFileSync(fakePi, `import { appendFileSync } from "node:fs";
 const id = process.env.PI_REQUEST_ID;
-if (!id) throw new Error("fakePi requires PI_REQUEST_ID; this fixture only permits ordinary PA requests");
-appendFileSync(${JSON.stringify(callsFile)}, JSON.stringify({ requestId: id, cwd: process.cwd(), args: process.argv.slice(2), pid: process.pid }) + "\\n");
-const text = "fakePi echoed PI_REQUEST_ID=" + id;
+if (!id && !process.argv.at(-1).includes("用户要办的事：有总结的测试编译")) throw new Error("fixture 模拟总结模型不可用");
+if (process.env.PI_REQUEST_TEXT === "fixture-exit") process.exit(77);
+if (process.env.PI_REQUEST_TEXT === "fixture-empty") process.exit(0);
+ if (process.env.PI_REQUEST_TEXT === "fixture-model-402") {
+   const failure = { role: "assistant", stopReason: "error", errorMessage: "402: Insufficient Balance internal-provider-details", content: [] };
+   console.log(JSON.stringify({ type: "message_end", message: failure }));
+   console.log(JSON.stringify({ type: "agent_end", messages: [failure] }));
+   process.exit(0);
+ }
+ if (id) appendFileSync(${JSON.stringify(callsFile)}, JSON.stringify({ requestId: id, cwd: process.cwd(), args: process.argv.slice(2), pid: process.pid, noticeContext: process.env.PA_DELIVERED_NOTICE_CONTEXT }) + "\\n");
+ let text = id ? "fakePi echoed PI_REQUEST_ID=" + id : ${JSON.stringify(modelNotice)};
+ const statusJob = /^fixture-confirm-cancel (ca-[a-f0-9-]+)$/.exec(process.env.PI_REQUEST_TEXT ?? "")?.[1];
+ if (statusJob) {
+   const url = new URL("/api/delegations/" + statusJob, process.env.PI_API_URL);
+   if (url.hostname !== "127.0.0.1") throw new Error("fixture requires loopback status endpoint");
+   const status = await fetch(url, {headers:{"x-token":process.env.PI_GUI_TOKEN}});
+   const { job } = await status.json();
+   if (!status.ok || !job?.noticeReceipt) throw new Error("fixture did not get a verified status receipt");
+   text = job.noticeReceipt.text;
+   process.stdout.write(JSON.stringify({type:"tool_execution_end",toolName:"agent_status",toolCallId:"status-fixture",result:{details:{noticeReceipt:job.noticeReceipt},content:[{type:"text",text}]}}) + "\\n");
+ }
 process.stdout.write(JSON.stringify({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text }] }] }) + "\\n");
 `);
   // Keep production files byte-for-byte unchanged. A test-only import guard
@@ -496,11 +516,12 @@ syncBuiltinESMExports();
 `);
   const port = await freePort();
   const token = `fixture-only-${randomUUID()}`;
+  const chatFile = path.join(root, "memory", "chat.jsonl");
   writeFileSync(path.join(root, "config.json"), JSON.stringify({
     agent: { userId: "background-selftest-user", workspace: "workspace", maxConcurrent: 1, timeoutMs: 10_000 },
     gui: { host: "127.0.0.1", port, token }, telegram: { enabled: false }, tasks: [],
-    pi: { command: process.execPath, args: [fakePi], thinking: "", models: {} },
-    delegations: { pollIntervalMs: 50, qqBridgeDir: path.join(root, "fake-qq", "memory", "bridge") },
+    pi: { command: process.execPath, args: [fakePi], thinking: "", defaultModel: "deepseek-flash", models: { "deepseek-flash": "deepseek-flash" } },
+    delegations: { pollIntervalMs: 50, reviewTimeoutMs: 10_000, qqBridgeDir: path.join(root, "fake-qq", "memory", "bridge") },
   }, null, 2));
   const fixture = startFixture(path.join(root, "src", "main.ts"), guard, root);
   const api = client(port, token, { forbidDelegationWrites: true });
@@ -547,7 +568,7 @@ syncBuiltinESMExports();
       assert.equal(notifications[0].id, notificationId);
       assert.equal(notifications[0].text, expectedReply);
       assert.equal(notifications[0].kind, "reply");
-      const historyResponse = await api("/api/history");
+      const historyResponse = await api("/api/history?n=2");
       assert.equal(historyResponse.status, 200, historyResponse.text);
       assert(Array.isArray(historyResponse.body));
       const history = historyResponse.body;
@@ -568,7 +589,6 @@ syncBuiltinESMExports();
       assert.equal(path.resolve(invocations[0].cwd), path.join(root, "workspace"));
       const sessionIndex = invocations[0].args.indexOf("--session");
       assert(sessionIndex >= 0 && inside(root, invocations[0].args[sessionIndex + 1]), "会话只能写入 fixture root");
-      assert.equal(jsonLines(path.join(root, "memory", "chat.jsonl")).length, 2);
       const diskRequest = jsonFile(path.join(root, "memory", "requests.json")).requests.find((record) => record.id === accepted.id);
       assert.equal(diskRequest.reply, expectedReply);
       assert(diskRequest.settledAt);
@@ -584,13 +604,135 @@ syncBuiltinESMExports();
       const finalStatus = await api("/api/status");
       assert.equal(finalStatus.body.backgroundJobs, 0);
       assert.equal(finalStatus.body.busy, 0);
+      assert.equal(finalStatus.body.timeouts.reviewMs, 10_000);
+      assert.equal(finalStatus.body.timeouts.noticeMs, 45_000);
       assert(!fixture.output.includes("FIXTURE_SAFETY_BLOCKED"), fixture.output);
-      console.log(`   普通聊天 request=${accepted.id}；fakePi=1 次；chatstore=2 条；outbox=1 条；CA=0`);
+      console.log(`   普通聊天 request=${accepted.id}；fakePi=1 次；聊天落盘 2 条；outbox=1 条；CA=0`);
     });
     if (failures.some((failure) => failure.name.startsWith("真实 main 串接"))) console.error(`main fixture 日志\n${fixture.output}`);
+    await check("失败回执只把已确认的正文带入同一聊天后续上下文", async () => {
+      const source = { channel: "telegram", chatId: "42" };
+      for (const [text, expected, notice] of [
+        ["fixture-exit", /退出码 77/, /退出码 77/],
+        ["fixture-empty", /未返回答复/, /没有返回正文/],
+        ["fixture-model-402", /402.*Insufficient Balance/, /DeepSeek API 余额不足（402）/],
+      ]) {
+        const send = async (message, origin = source) => expectStatus(await api("/api/requests", { method: "POST", body: { text: message, source: origin } }), 202, "fixture request").request;
+        const ask = async (origin = source) => {
+          const followup = await send("刚才出了什么问题？", origin);
+          assert.equal((await terminalRequest(api, followup.id)).status, "completed");
+          return jsonLines(callsFile).find((entry) => entry.requestId === followup.id);
+        };
+        const original = await send(text);
+        const failed = await until(async () => expectStatus(await api(`/api/requests/${original.id}`), 200, "fixture failed request").request,
+          (record) => Boolean(record.settledAt), "失败记录已结算");
+        assert.equal(failed.status, "failed");
+        assert.equal(failed.reply, "");
+        assert.match(failed.error, expected);
+        const outbox = expectStatus(await api("/api/notifications?channel=telegram"), 200, "failure outbox").notifications;
+        const message = outbox.find(n => n.id === "reply:" + original.id);
+        assert.deepEqual(message.source, source);
+        assert.match(message.text, notice);
+        assert(!message.text.includes("internal-provider-details"));
+        assert(jsonLines(chatFile).some(m => m.id === message.id && m.text === message.text));
+        assert(!(await ask()).noticeContext.includes(message.text), "投递未确认时不能把这条回执当作用户已经收到");
+        expectStatus(await api(`/api/notifications/${encodeURIComponent(message.id)}/ack`, { method: "POST" }), 200, "failure ACK");
+        const call = await ask();
+        assert(JSON.parse(call.noticeContext).some((item) => item.text === message.text));
+        assert(!call.args.at(-1).includes(message.text), "回执走临时上下文，不能写进持久化的用户 prompt");
+        assert(!call.noticeContext.includes("internal-provider-details"));
+        assert.equal((await ask({ ...source, threadId: 8 })).noticeContext, "");
+      }
+    });
   } finally {
     await stopFixture(fixture);
   }
+  await check("重启恢复后保留模型和故障回执，聊天已送达的同一结果不再发", async () => {
+    const id = "ca-" + randomUUID(), now = new Date().toISOString();
+    const source = { channel: "telegram", chatId: "42" };
+    const job = { id, name: "fixture-terminal", worker: "test", task: "测试编译", cwd: root, canonicalCwd: root,
+      status: "failed", message: "编译错误", createdAt: now, finishedAt: now, closedAt: now, source,
+      timeoutMs: 1000, lastOutput: "", reportPath: path.join(root, "memory", "delegation-results", id + ".json") };
+    const requestId = randomUUID(), acceptedJobId = "ca-" + randomUUID();
+    const requestFile = path.join(root, "memory", "requests.json");
+    const storedRequests = jsonFile(requestFile);
+    storedRequests.requests.push({ id: requestId, status: "queued", text: "fixture-empty", uploadPaths: [], source, createdAt: now });
+    const acceptedJob = { ...job, id: acceptedJobId, name: "fixture-accepted", requestId, notifiedAt: now,
+      reportPath: path.join(root, "memory", "delegation-results", acceptedJobId + ".json") };
+    const summarizedId = "ca-" + randomUUID();
+    const summarized = { ...job, id: summarizedId, name: "fixture-summarized", task: "有总结的测试编译",
+      reportPath: path.join(root, "memory", "delegation-results", summarizedId + ".json") };
+    const trustId = "ca-" + randomUUID();
+    const trust = { ...job, id: trustId, name: "fixture-trust", worker: "codex", launchPhase: "starting_agent",
+      startupBlocker: "codex-folder-trust", message: "Codex 启动时要求确认目录信任。指令尚未发出。",
+      reportPath: path.join(root, "memory", "delegation-results", trustId + ".json") };
+    const loginId = "ca-" + randomUUID();
+    const login = { ...job, id: loginId, name: "fixture-login", worker: "claude", launchPhase: "starting_agent",
+      startupBlocker: "authentication", message: "Claude 启动时要求登录。指令尚未发出。",
+      reportPath: path.join(root, "memory", "delegation-results", loginId + ".json") };
+    const cancelledId = "ca-" + randomUUID();
+    const cancelled = { ...job, id: cancelledId, name: "fixture-cancelled", status: "cancelled", message: "任务已取消。",
+      reportPath: path.join(root, "memory", "delegation-results", cancelledId + ".json") };
+    const cancellationReceipt = jobNoticeReceipt(cancelled);
+    const cancelRequestId = randomUUID();
+    storedRequests.requests.push({ id: cancelRequestId, status: "completed", text: "取消任务", reply: "已取消。", uploadPaths: [], source,
+      createdAt: now, startedAt: now, finishedAt: now, settledAt: now, meta: { coveredNotices: [cancellationReceipt.key] } });
+    writeFileSync(requestFile, JSON.stringify(storedRequests));
+    const notificationFile = path.join(root, "memory", "notifications.json");
+    const delivered = new NotificationStore({ file: notificationFile });
+    delivered.put({ id: `reply:${cancelRequestId}`, source, text: "已取消。", kind: "reply" });
+    delivered.ack(`reply:${cancelRequestId}`);
+    writeFileSync(path.join(root, "memory", "delegations.json"), JSON.stringify({ version: 1, jobs: [job, acceptedJob, summarized, trust, login, cancelled] }));
+    const configFile = path.join(root, "config.json");
+    const config = jsonFile(configFile);
+    config.delegations.noticeTimeoutMs = 75_000;
+    writeFileSync(configFile, JSON.stringify(config));
+    const restored = startFixture(path.join(root, "src", "main.ts"), guard, root);
+    try {
+      const record = await until(async () => {
+        if (restored.exited) throw new Error(restored.output);
+        try { return (await api("/api/notifications?channel=telegram")).body?.notifications?.find(n => n.id.includes(summarizedId)); }
+        catch { return undefined; }
+      }, Boolean, "恢复后的终态回执");
+      assert.equal(record.text, modelNotice);
+      assert.equal((await api("/api/status")).body.timeouts.noticeMs, 75_000);
+      assert.deepEqual(record.source, source);
+      assert.equal(record.ackedAt, undefined);
+      assert(jsonLines(chatFile).some(m => m.id === record.id && m.text === record.text));
+      assert(restored.output.includes("reason=call-failure"), restored.output);
+      const reply = await terminalRequest(api, requestId);
+      assert.equal(reply.status, "failed");
+      assert.equal(reply.reply, "");
+      assert.match(reply.error, /未返回答复/);
+      const jobs = expectStatus(await api("/api/delegations"), 200, "fixture accepted jobs").jobs;
+      assert.equal(jobs.find(job => job.requestId === requestId).id, acceptedJobId, "任务仍可按内部编号追踪");
+      assert.equal(jobs.find(job => job.id === id).status, "failed");
+      const pending = await until(async () => expectStatus(await api("/api/notifications?channel=telegram"), 200, "fixture terminal notifications").notifications,
+        (items) => [id, trustId, loginId].every((jobId) => items.some((item) => item.id.includes(jobId))), "系统故障回执已入队");
+      await until(async () => expectStatus(await api(`/api/delegations/${cancelledId}`), 200, "cancelled status").job,
+        (item) => Boolean(item.notifiedAt), "重复取消回执已经处理");
+      const cancellationNoticeId = jobNoticeId(cancelled, "terminal");
+      assert(!jsonFile(notificationFile).notifications.some((item) => item.id === cancellationNoticeId));
+      assert(!jsonLines(chatFile).some((item) => item.id === cancellationNoticeId));
+      assert.match(pending.find(n => n.id.includes(id)).text, /fixture-terminal.*执行失败/);
+      const sentTrust = pending.find(n => n.id.includes(trustId));
+      assert.match(sentTrust.text, /未投递，Codex 启动时要求确认是否信任/);
+      assert.match(pending.find(n => n.id.includes(loginId)).text, /未投递，Claude Code 启动时要求登录/);
+      for (const message of [record, sentTrust]) {
+        expectStatus(await api(`/api/notifications/${encodeURIComponent(message.id)}/ack`, { method: "POST" }), 200, "background notice ACK");
+      }
+      const followup = expectStatus(await api("/api/requests", { method: "POST", body: { text: "刚才那两项任务进度怎样？", source } }), 202, "followup request").request;
+      assert.equal((await terminalRequest(api, followup.id)).status, "completed");
+      const call = jsonLines(callsFile).find((entry) => entry.requestId === followup.id);
+      const notices = JSON.parse(call.noticeContext);
+      assert(notices.some((notice) => notice.jobId === trustId && notice.status === "failed" && notice.text === sentTrust.text));
+      assert(notices.some((notice) => notice.jobId === summarizedId && notice.text === modelNotice));
+      const statusRequest = expectStatus(await api("/api/requests", { method: "POST", body: { text: `fixture-confirm-cancel ${cancelledId}`, source } }), 202, "model observed status").request;
+      const statusReply = await terminalRequest(api, statusRequest.id);
+      assert.equal(statusReply.reply, cancellationReceipt.text);
+      assert.deepEqual(statusReply.meta.coveredNotices, [cancellationReceipt.key]);
+    } finally { await stopFixture(restored); }
+  });
 }
 
 try {

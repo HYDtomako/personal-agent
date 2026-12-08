@@ -705,19 +705,19 @@ try {
   pass("前端离线重试确认→feature GET→integrate POST/202；不重跑 CA、不解除 hold、不锁聊天");
 
   const extensionSource = originalRead(path.join(root, "workspace", ".pi", "extensions", "delegate-tools.ts"), "utf8");
-  const system = originalRead(path.join(root, "workspace", ".pi", "SYSTEM.md"), "utf8");
+  const system = originalRead(path.join(root, "workspace", ".pi", "SYSTEM.example.md"), "utf8");
   assert.doesNotMatch(extensionSource, /node:child_process|\bspawn\s*\(|\bexec(?:File|Sync)?\s*\(|ensureServer|readPane|\bsleep\s*\(/);
   assert.match(extensionSource, /--auto/);
-  assert.match(system, /--auto.*完全自动/);
-  assert.match(system, /300 秒/);
+  assert.match(system, /后台委派使用完全自动模式/);
+  assert.match(system, /180 秒/);
   assert.match(system, /15 分钟无进展/);
   assert.match(system, /240 分钟（4 小时）/);
-  assert.match(system, /不要每次派活用键盘重新切模型/);
-  assert.match(system, /不要再手动 qq_send 重复回执/);
+  assert.match(system, /不要在派活时用键盘重新切模型/);
+  assert.match(system, /不要手动 qq_send 重复发送/);
   assert.match(system, /旧文件信箱 fallback/);
   assert.match(system, /projectDelivery === true/);
   assert.match(system, /默认 `isolation=direct`.*job\.cwd.*原项目/);
-  assert.match(system, /只有胡同学明确要求隔离.*isolation=worktree/);
+  assert.match(system, /只有用户明确要求隔离.*isolation=worktree/);
   assert.match(system, /不论哪种模式.*禁止自行 `git commit\/push\/merge\/stash\/reset`/);
   assert.match(system, /direct 模式下改动已经在原项目/);
   assert.match(system, /禁止 agent_dispatch\/agent_integrate\/reply\/keys\/cancel\/close/);
