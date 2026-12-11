@@ -147,6 +147,7 @@
     white-space: pre;
   }
   .bubble img { max-width: 100%; border-radius: 8px; margin-top: 6px; display: block; }
+  .bubble .message-image img { max-height: 440px; object-fit: contain; }
   .quote-text {
     margin: 0; min-width: 0; border-left: 2px solid var(--accent); padding-left: 9px;
     color: var(--fg-dim); font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere;
@@ -200,6 +201,7 @@
   .cursor::after { content: "▍"; color: var(--fg-dim); animation: pulse 1s infinite; }
 
   #composer { flex: 0 0 auto; border-top: 1px solid var(--line); background: var(--bg-soft); padding: 10px 16px 14px; }
+  #composer.dragging { box-shadow: inset 0 0 0 2px var(--accent); }
   .composer-inner { max-width: 880px; margin: 0 auto; display: flex; flex-direction: column; gap: 8px; }
   .composer-row { display: flex; gap: 8px; align-items: flex-end; }
   #quoteDraft { display: flex; align-items: center; gap: 8px; }
@@ -238,6 +240,7 @@
     display: inline-flex; gap: 6px; align-items: center;
   }
   .chip button { border: 0; background: transparent; color: var(--fg-faint); padding: 0 0 0 2px; cursor: pointer; font-size: 13px; }
+  .chip img { width: 36px; height: 36px; object-fit: cover; border-radius: 5px; }
   .empty { color: var(--fg-faint); text-align: center; margin-top: 15vh; line-height: 2; }
   .empty kbd { background: var(--bg-msg); border: 1px solid var(--line); border-radius: 5px; padding: 1px 6px; font-size: 12px; }
 </style>
@@ -281,7 +284,7 @@
     <div class="composer-row">
       <textarea id="ta" rows="1" placeholder="说点什么…（Enter 发送，Shift+Enter 换行）"></textarea>
       <button id="mic" title="语音输入（点击开始/停止）">🎤</button>
-      <button id="attach" title="上传文件">＋</button>
+      <button id="attach" title="上传文件，也可以粘贴或拖入图片" aria-label="上传附件">＋</button>
       <button id="send" class="primary">发送</button>
       <button id="stop" class="danger" hidden>停止</button>
     </div>
@@ -326,6 +329,7 @@ const sendBtn = document.getElementById('send');
 const stopBtn = document.getElementById('stop');
 const attachBtn = document.getElementById('attach');
 const fileInput = document.getElementById('file');
+const composer = document.getElementById('composer');
 const dot = document.getElementById('dot');
 const metaEl = document.getElementById('meta');
 const hintEl = document.getElementById('hint');
@@ -341,6 +345,7 @@ let pendingQuote = '';
 let streaming = null;      // 当前 PA 回复，包含 requestId；后台通知不触碰它
 let busy = false;          // 只表示当前 PA 正在处理，不锁聊天输入
 let submitting = false;    // 只锁一次 /api/send 的 HTTP 提交
+let uploading = 0;
 const renderedMessages = new Map();
 const foregroundStreams = new Map();
 const finishedRequests = new Set();
@@ -800,10 +805,18 @@ function renderMessage(m, beforeRow = null) {
   const meta = m.meta || {};
   if (meta.images && meta.images.length) {
     for (const p of meta.images) {
+      const link = document.createElement('a');
+      link.className = 'message-image';
+      link.href = q('/api/file?p=' + encodeURIComponent(p));
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      link.title = '打开原图';
       const img = document.createElement('img');
-      img.src = q('/api/file?p=' + encodeURIComponent(p));
+      img.src = link.href;
+      img.alt = m.role === 'user' ? '用户发送的图片' : 'PA 回复中的图片';
       img.loading = 'lazy';
-      bubble.appendChild(img);
+      link.appendChild(img);
+      bubble.appendChild(link);
     }
   }
   if (meta.tools && meta.tools.length) {
@@ -848,6 +861,12 @@ function renderChips() {
     const c = document.createElement('span');
     c.className = 'chip';
     c.innerHTML = esc(p.name) + ' <button title="移除">×</button>';
+    if (p.image) {
+      const preview = document.createElement('img');
+      preview.src = q('/api/file?p=' + encodeURIComponent(p.image));
+      preview.alt = '';
+      c.prepend(preview);
+    }
     c.querySelector('button').onclick = () => { pending.splice(i, 1); renderChips(); updateSend(); };
     chipsEl.appendChild(c);
   });
@@ -1016,8 +1035,8 @@ function connect() {
 
 // ── 交互 ──
 function updateSend() {
-  sendBtn.disabled = submitting || (!ta.value.trim() && pending.length === 0);
-  sendBtn.textContent = submitting ? '发送中…' : '发送';
+  sendBtn.disabled = submitting || uploading > 0 || (!ta.value.trim() && pending.length === 0);
+  sendBtn.textContent = submitting ? '发送中…' : uploading > 0 ? '上传中…' : '发送';
 }
 
 ta.addEventListener('input', () => {
@@ -1033,26 +1052,58 @@ ta.addEventListener('keydown', (e) => {
 });
 
 attachBtn.onclick = () => fileInput.click();
-fileInput.onchange = async () => {
-  for (const f of fileInput.files) {
-    try {
-      const res = await api('/api/upload?name=' + encodeURIComponent(f.name), { method: 'POST', body: f });
-      const j = await res.json();
-      if (j.ok) pending.push({ path: j.path, name: j.name });
-      else hintEl.textContent = '上传失败：' + (j.error || f.name);
-    } catch (err) {
-      hintEl.textContent = '上传失败：' + err.message;
-    }
-  }
+fileInput.onchange = () => {
+  const files = Array.from(fileInput.files);
   fileInput.value = '';
-  renderChips();
-  updateSend();
+  addUploads(files);
 };
+
+ta.addEventListener('paste', (e) => {
+  const images = Array.from(e.clipboardData?.files || []).filter((file) => file.type.startsWith('image/'));
+  if (images.length) addUploads(images);
+});
+
+composer.addEventListener('dragover', (e) => {
+  if (!Array.from(e.dataTransfer.types).includes('Files')) return;
+  e.preventDefault();
+  e.dataTransfer.dropEffect = 'copy';
+  composer.classList.add('dragging');
+});
+composer.addEventListener('dragleave', (e) => {
+  if (!composer.contains(e.relatedTarget)) composer.classList.remove('dragging');
+});
+composer.addEventListener('drop', (e) => {
+  composer.classList.remove('dragging');
+  const files = Array.from(e.dataTransfer.files);
+  if (!files.length) return;
+  e.preventDefault();
+  addUploads(files);
+});
+
+async function addUploads(files) {
+  if (!files.length) return;
+  uploading++;
+  updateSend();
+  try {
+    for (const file of files) {
+      try {
+        const upload = await apiResult('/api/upload?name=' + encodeURIComponent(file.name || '截图'), { method: 'POST', body: file });
+        pending.push({ path: upload.path, name: upload.name, image: upload.image });
+        renderChips();
+      } catch (err) {
+        hintEl.textContent = '上传失败：' + err.message;
+      }
+    }
+  } finally {
+    uploading--;
+    updateSend();
+  }
+}
 
 async function send() {
   const draft = ta.value;
   const text = draft.trim();
-  if (submitting || (!text && pending.length === 0)) return;
+  if (submitting || uploading > 0 || (!text && pending.length === 0)) return;
   const attachments = pending.slice();
   const uploads = attachments.map((p) => p.path);
   const quote = pendingQuote || undefined;

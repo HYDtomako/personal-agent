@@ -92,6 +92,15 @@ test("loop and tool budget stops are failures, do not retry and release the slot
   assert.equal(normal.ok, true); assert.equal(runner.busy, 0);
 });
 
+test("large echoed user images preserve the final reply and do not raise the limit for text", { timeout: 10000 }, async (t) => {
+  const runner = runnerFixture(t);
+  const result = await runner.run("large-image", {});
+  assert.equal(result.ok, true);
+  assert.equal(result.text, "image received");
+  const tooMuchText = await runner.run("large-image-with-oversize-text", {});
+  assert.equal(tooMuchText.metrics.stopReason, "output_limit");
+});
+
 test("changing observations are not mistaken for a no-progress loop, and queued runs measure their wait", { timeout: 10000 }, async (t) => {
   const runner = runnerFixture(t, { maxRepeatedToolFailures: 2 });
   assert.equal((await runner.run("progress", {})).ok, true);

@@ -71,6 +71,22 @@ interface Job extends RunOptions {
 }
 
 const MAX_CAPTURE = 2_000_000; // 单条 JSON 事件的字符上限
+const MAX_IMAGE_EVENT = 32 * 1024 * 1024;
+const IMAGE_EVENT_TYPES = new Set(["message_start", "message_end", "turn_end", "agent_end", "agent_settled"]);
+
+function echoedImageChars(event: Record<string, any>): number {
+  if (!IMAGE_EVENT_TYPES.has(event.type)) return 0;
+  const messages = Array.isArray(event.messages) ? event.messages : [event.message];
+  let chars = 0;
+  for (const message of messages) {
+    if (message?.role !== "user" || !Array.isArray(message.content)) continue;
+    for (const part of message.content) {
+      if (part?.type === "image" && typeof part.data === "string" && typeof part.mimeType === "string"
+          && part.mimeType.startsWith("image/")) chars += part.data.length;
+    }
+  }
+  return chars;
+}
 
 export class PiRunner {
   private readonly opts: RunnerOptions;
@@ -209,12 +225,21 @@ export class PiRunner {
       if (guard === "tool_budget") stop(guard, "PA 本轮工具调用预算已耗尽，已停止继续执行；已产生的外部操作需要核实，未自动重试。");
       if (guard === "repeated_tool_failure") stop(guard, "同一工具以相同参数连续返回相同失败，PA 本轮已停止；请调整条件后继续，未自动重试工具。");
     };
+    const stopForOutputSize = () => stop("output_limit", "pi 单条输出事件过大，本轮已停止，结果未确认");
     const parse = (line: string) => {
       if (!line.trim() || stopped) return;
-      if (line.length > MAX_CAPTURE) { stop("output_limit", "pi 单条输出事件过大，本轮已停止，结果未确认"); return; }
-      let event: unknown;
-      try { event = JSON.parse(line); } catch { return; }
-      if (event && typeof event === "object" && !Array.isArray(event)) handle(event as Record<string, unknown>);
+      if (line.length > MAX_IMAGE_EVENT) { stopForOutputSize(); return; }
+      let event: Record<string, unknown> | undefined;
+      try {
+        const parsed = JSON.parse(line);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) event = parsed;
+      } catch { /* 非 JSON 输出不交给事件处理器。 */ }
+      // Pi 会把用户图片的 Base64 随事件原样回传。回显之外的内容仍使用原有上限。
+      if (line.length > MAX_CAPTURE && line.length - (event ? echoedImageChars(event) : 0) > MAX_CAPTURE) {
+        stopForOutputSize();
+        return;
+      }
+      if (event) handle(event);
     };
 
     return new Promise((resolve) => {
@@ -227,7 +252,13 @@ export class PiRunner {
           buffer = buffer.slice(newline + 1);
           parse(line);
         }
-        if (buffer.length > MAX_CAPTURE) { buffer = ""; stop("output_limit", "pi 单条输出事件过大，本轮已停止，结果未确认"); }
+        if (buffer.length > MAX_CAPTURE) {
+          const type = /^\s*\{\s*"type"\s*:\s*"([^"]+)"/.exec(buffer)?.[1];
+          if (buffer.length > MAX_IMAGE_EVENT || !buffer.trimStart().startsWith("{") || (type && !IMAGE_EVENT_TYPES.has(type))) {
+            buffer = "";
+            stopForOutputSize();
+          }
+        }
       });
       child.stderr.setEncoding("utf8");
       child.stderr.on("data", (chunk: string) => { if (stderr.length < 8000) stderr = (stderr + chunk).slice(0, 8000); });

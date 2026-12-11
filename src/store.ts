@@ -18,7 +18,7 @@ export interface ChatMeta {
   jobId?: string;
   /** 本次运行调用的工具（按顺序） */
   tools?: Array<{ name: string; detail: string; isError?: boolean }>;
-  /** 助手产出的图片（相对 workspace 的路径） */
+  /** 消息中的图片（相对 workspace 的路径） */
   images?: string[];
 }
 

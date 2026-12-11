@@ -8,7 +8,7 @@ import { PiRunner, type PiEvent } from "./runner.ts";
 import { MemoryStore } from "./memory.ts";
 import { NotionMemory, NotionMemoryCache } from "./notion-memory.ts";
 import { ChatStore, type ChatMessage, type ChatMeta } from "./store.ts";
-import { ingestUploads } from "./uploads.ts";
+import { ingestUploads, uploadedImageRef } from "./uploads.ts";
 import { GuiServer } from "./server.ts";
 import { TaskScheduler, type ScheduledTask } from "./tasks.ts";
 import { acquireInstance } from "../app/runtime.mjs";
@@ -207,10 +207,12 @@ const requests = new ConversationQueue({
   file: path.join(root, "memory", "requests.json"),
   execute: handleRequest,
   onAccepted: (request) => {
+    const images = request.uploadPaths.map((file) => uploadedImageRef(workspaceDir, uploadDir, file))
+      .filter((image) => image !== undefined);
     const saved = store.appendOnce({
       id: `user:${request.id}`, role: "user", text: redactSensitive(request.text),
       ...(request.quote === undefined ? {} : { quote: redactSensitive(request.quote) }),
-      via: sourceLabel(request.source), meta: { requestId: request.id },
+      via: sourceLabel(request.source), meta: { requestId: request.id, ...(images.length ? { images } : {}) },
     });
     if (saved.inserted) server.broadcast("user", saved.message);
   },
@@ -669,7 +671,8 @@ function cleanupWorkspaceTemp(): void {
   try {
     for (const f of readdirSync(dir)) {
       const p = path.join(dir, f);
-      if (statSync(p).mtimeMs < cutoff) unlinkSync(p);
+      const stat = statSync(p);
+      if (stat.isFile() && stat.mtimeMs < cutoff) unlinkSync(p);
     }
   } catch {
     /* ignore */

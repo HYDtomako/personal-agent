@@ -62,9 +62,14 @@ function rig(options = {}) {
     ...options.clock,
   };
   const fakeFetch = async (url, init) => {
-    const call = { url, route: new URL(url).pathname, init, body: init.body ? JSON.parse(init.body) : undefined };
+    const body = Buffer.isBuffer(init.body) ? init.body : init.body ? JSON.parse(init.body) : undefined;
+    const call = { url, route: new URL(url).pathname, init, body };
     calls.push(call);
     const respond = () => {
+      if (call.route === "/api/upload" && init.method === "POST") {
+        const image = `attachments/images/${createHash("sha256").update(body).digest("hex")}.png`;
+        return json({ ok: true, path: `/fixture/${image}`, image });
+      }
       if (call.route === "/api/requests" && init.method === "POST") {
         const key = call.body.idempotencyKey;
         if (!accepted.has(key)) accepted.set(key, { id: `request-${accepted.size + 1}`, status: "running" });
@@ -135,6 +140,69 @@ test("Telegram replies send the selected excerpt or the original text/caption as
     ["这句是什么意思？", selected], ["这句话呢？", "跨话题选中的句子"], ["能重述一下吗？", "整条消息"],
     ["这张图呢？", "被回复的图片说明"], ["看图", undefined],
   ]);
+});
+
+test("Telegram photo-only messages, image documents and replies upload binary bytes before submitting", async () => {
+  const photo = [
+    { file_id: "large", width: 900, height: 600 },
+    { file_id: "small", width: 90, height: 60 },
+  ];
+  const document = { file_id: "file", file_name: "截图.png", mime_type: "application/octet-stream" };
+  const bytes = Buffer.from([0x89, 0x50, 0x0a, 0xff]);
+  const downloads = [];
+  const r = rig({
+    updates: [
+      update(1, "", { photo }), update(2, "", { text: undefined, caption: "说明", document }),
+      update(3, "请看图", { reply_to_message: { caption: "原图", photo } }),
+      update(4, "", { photo, from: { id: 8 } }),
+    ],
+    bridgeOptions: { downloadImage: async (id) => { downloads.push(id); return bytes; } },
+  });
+  await r.bridge.receiveOnce();
+  assert.deepEqual(downloads, ["large", "file", "large"]);
+  assert.deepEqual(r.calls.map((call) => call.route), Array(3).fill(["/api/upload", "/api/requests"]).flat());
+  const uploads = r.calls.filter((call) => call.route === "/api/upload");
+  assert.equal(new URL(uploads[1].url).searchParams.get("name"), "截图.png");
+  for (const call of uploads) {
+    assert.equal(new URL(call.url).searchParams.get("image"), "1");
+    assert.equal(call.init.headers["content-type"], "application/octet-stream");
+    assert.deepEqual(call.body, bytes);
+  }
+  assert.deepEqual(posts(r).map(({ body }) => [body.text, body.quote, body.uploads.length]), [
+    ["", undefined, 1], ["说明", undefined, 1], ["请看图", "原图", 1],
+  ]);
+  assert.equal(r.store.load().offset, 5);
+});
+
+test("Telegram image submit retries reuse the attachment, and rejected images do not block later updates", async () => {
+  let disconnect = true;
+  const r = rig({
+    updates: [
+      update(1, "", { photo: [{ file_id: "photo" }] }),
+      update(2, "", { document: { file_id: "bad", mime_type: "image/svg+xml" } }),
+      update(3, "继续聊天"),
+    ],
+    bridgeOptions: { downloadImage: async (id) => Buffer.from(id) },
+    fetch: (call, respond) => {
+      if (call.body?.idempotencyKey === "telegram:1" && disconnect) {
+        disconnect = false;
+        respond();
+        throw networkError();
+      }
+      if (Buffer.isBuffer(call.body) && call.body.toString() === "bad") return json({ ok: false }, 415);
+      return respond();
+    },
+  });
+  await assert.rejects(r.bridge.receiveOnce(), TypeError);
+  assert.equal(r.store.load().offset, 0);
+  const restarted = r.restart();
+  await restarted.receiveOnce();
+  assert.deepEqual(posts(r)[0].body, posts(r)[1].body);
+  assert.equal(posts(r)[2].body.text, "继续聊天");
+  assert.equal(r.accepted.size, 2);
+  assert.equal(r.store.load().offset, 4);
+  await restarted.deliverOnce();
+  assert.match(r.sent[0][1], /无法读取/);
 });
 
 test("unfinished background work does not prevent a second message being accepted", async () => {
