@@ -5,6 +5,7 @@ import { setTimeout as delay } from "node:timers/promises";
 
 export const HTTP_TIMEOUT_MS = 9000;
 export const MAX_TG_LEN = 4000;
+export const MAX_TELEGRAM_IMAGE_BYTES = 20_000_000;
 
 const systemClock = {
   now: () => Date.now(),
@@ -62,12 +63,13 @@ export function createTelegramClient({ baseUrl, token = "", fetch: fetchImpl = g
   const base = String(baseUrl).replace(/\/+$/, "");
   async function request(route, method = "GET", body, expectedStatus = 200) {
     const signal = time.timeoutSignal(HTTP_TIMEOUT_MS);
+    const raw = Buffer.isBuffer(body);
     let response;
     try {
       response = await fetchImpl(`${base}${route}`, {
         method,
-        headers: { ...(body === undefined ? {} : { "content-type": "application/json" }), ...(token ? { "x-token": token } : {}) },
-        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+        headers: { ...(body === undefined ? {} : { "content-type": raw ? "application/octet-stream" : "application/json" }), ...(token ? { "x-token": token } : {}) },
+        ...(body === undefined ? {} : { body: raw ? body : JSON.stringify(body) }),
         signal,
       });
     } catch (error) {
@@ -92,10 +94,23 @@ export function createTelegramClient({ baseUrl, token = "", fetch: fetchImpl = g
     return data;
   }
   return {
-    async submit({ text, quote, chatId, threadId, updateId }) {
+    async uploadImage(name, bytes) {
+      let data;
+      try {
+        data = await request(`/api/upload?image=1&name=${encodeURIComponent(name)}`, "POST", bytes);
+      } catch (error) {
+        if (error instanceof TelegramBridgeError && [400, 413, 415].includes(error.status)) {
+          throw new TelegramBridgeError("image", "TELEGRAM_IMAGE_REJECTED");
+        }
+        throw error;
+      }
+      if (typeof data.path !== "string" || !data.path || !data.image) throw protocolError("INVALID_IMAGE_RECEIPT");
+      return data.path;
+    },
+    async submit({ text, quote, uploads, chatId, threadId, updateId }) {
       const source = { channel: "telegram", chatId: String(chatId), ...(threadId == null ? {} : { threadId }) };
       const data = await request("/api/requests", "POST", {
-        text, quote, source, idempotencyKey: `telegram:${String(updateId)}`,
+        text, quote, uploads, source, idempotencyKey: `telegram:${String(updateId)}`,
       }, 202);
       if (!data.request || typeof data.request.id !== "string" || !data.request.id || typeof data.request.status !== "string") {
         throw protocolError("INVALID_REQUEST_RECEIPT");
@@ -111,6 +126,21 @@ export function createTelegramClient({ baseUrl, token = "", fetch: fetchImpl = g
       await request(`/api/notifications/${encodeURIComponent(id)}/ack`, "POST");
     },
   };
+}
+
+function telegramImage(message) {
+  const photo = Array.isArray(message?.photo) && message.photo.filter((item) => typeof item?.file_id === "string" && item.file_id)
+    .sort((a, b) => b.width * b.height - a.width * a.height);
+  if (photo?.length) {
+    const largest = photo.find((item) => !(item.file_size > MAX_TELEGRAM_IMAGE_BYTES)) ?? photo[0];
+    return { id: largest.file_id, name: "telegram-photo.jpg", size: largest.file_size };
+  }
+  const doc = message?.document;
+  if (typeof doc?.file_id !== "string" || !doc.file_id) return;
+  const name = doc.file_name || "telegram-image";
+  if (/^image\//i.test(doc.mime_type ?? "") || /\.(?:png|jpe?g|gif|webp|bmp)$/i.test(name)) {
+    return { id: doc.file_id, name, size: doc.file_size };
+  }
 }
 
 /** Keep each chunk within Telegram's limit without splitting a UTF-16 surrogate pair. */
@@ -274,7 +304,7 @@ function notificationPayload(notification) {
  * and receipt commit can still duplicate a chunk (at-least-once, not exactly-once).
  */
 export function createTelegramBridge({
-  api, getUpdates, send, store, allowFrom = [], clock = {}, log = () => {},
+  api, getUpdates, downloadImage, send, store, allowFrom = [], clock = {}, log = () => {},
   retryMs = 2000, deliveryIntervalMs = 1000, receiveIntervalMs = 100,
   logCooldownMs = 60_000, maxReceipts = 100, maxLocalReplies = 100,
 }) {
@@ -317,21 +347,38 @@ export function createTelegramBridge({
     const threadId = message.message_thread_id;
     if (threadId != null && !Number.isSafeInteger(threadId)) throw protocolError("INVALID_THREAD_ID");
     const text = String(message.text ?? message.caption ?? "").trim();
+    const enqueueReply = (reply) => {
+      if (state.localReplies.length >= maxLocalReplies) throw new TelegramBridgeError("capacity", "LOCAL_REPLY_LIMIT");
+      state.localReplies.push({ id: `telegram:${update.update_id}`, chatId, ...(threadId == null ? {} : { threadId }), text: reply, nextChunk: 0 });
+    };
     let localText;
-    if (text === "/start") {
+    if (text === "/start" && typeof message.text === "string") {
       localText = "咕嘎一号在线。直接发消息就能使唤，本机读写、命令、联网都能干。";
     } else if (!allowed.length) {
       localText = `当前未配置白名单，暂不转发。\n你的 Telegram id 是：${fromId}\n把它加进 config.json 的 telegram.allowFrom 后重启本脚本。`;
     }
     if (localText !== undefined) {
-      if (state.localReplies.length >= maxLocalReplies) throw new TelegramBridgeError("capacity", "LOCAL_REPLY_LIMIT");
-      state.localReplies.push({ id: `telegram:${update.update_id}`, chatId, ...(threadId == null ? {} : { threadId }), text: localText, nextChunk: 0 });
+      enqueueReply(localText);
       return; // Queued durably with the offset below, never wait for sendMessage.
     }
-    if (!text) return;
+    const image = telegramImage(message) ?? (text ? telegramImage(message.reply_to_message) : undefined);
+    if (!text && !image) return;
+    let uploads;
+    if (image) {
+      try {
+        if (image.size > MAX_TELEGRAM_IMAGE_BYTES) throw new TelegramBridgeError("image", "TELEGRAM_IMAGE_TOO_LARGE");
+        const bytes = await downloadImage(image.id);
+        uploads = [await api.uploadImage(image.name, bytes)];
+      } catch (error) {
+        if (!(error instanceof TelegramBridgeError) || error.kind !== "image") throw error;
+        enqueueReply(error.code === "TELEGRAM_IMAGE_TOO_LARGE" ? "这张图片超过 20 MB，请压缩后再发。"
+          : "这张图片无法读取，请以 PNG、JPEG、GIF、WebP 或 BMP 重新发送。");
+        return;
+      }
+    }
     const quote = [message.quote?.text, message.reply_to_message?.text, message.reply_to_message?.caption]
       .find((value) => typeof value === "string" && value.trim());
-    await api.submit({ text, quote, chatId, threadId, updateId: update.update_id });
+    await api.submit({ text, quote, uploads, chatId, threadId, updateId: update.update_id });
     log(`已提交 Telegram update ${update.update_id}；回复由 outbox 投递。`);
   }
 

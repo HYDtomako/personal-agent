@@ -12,7 +12,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { acquireInstance } from "./app/runtime.mjs";
 import {
-  HTTP_TIMEOUT_MS, TelegramBridgeError, classifyError, createTelegramClient,
+  HTTP_TIMEOUT_MS, MAX_TELEGRAM_IMAGE_BYTES, TelegramBridgeError, classifyError, createTelegramClient,
   createTelegramBridge, telegramSendBody, createTelegramSender, createTelegramDeliveryAudit,
 } from "./app/telegram-client.mjs";
 
@@ -93,7 +93,7 @@ const store = {
 function curl(args, input, timeoutMs = 30000) {
   return new Promise((resolve, reject) => {
     const child = spawn("curl", ["-sS", "--connect-timeout", "15", "-m", String(timeoutMs / 1000), "--write-out", "\n%{http_code}", ...args], { windowsHide: true });
-    let out = "";
+    const chunks = [];
     let settled = false;
     const finish = (error, value) => {
       if (settled) return;
@@ -106,8 +106,7 @@ function curl(args, input, timeoutMs = 30000) {
       child.kill();
       finish(new DOMException("curl deadline", "TimeoutError"));
     }, timeoutMs + 1000);
-    child.stdout.setEncoding("utf8");
-    child.stdout.on("data", (data) => { out += data; });
+    child.stdout.on("data", (data) => { chunks.push(data); });
     child.stderr.resume(); // Drain without logging URLs, credentials or raw responses.
     // Feeding an ASCII-encoded form through stdin also avoids Windows' 32K
     // command-line limit for long Chinese chunks (percent encoding expands them).
@@ -121,8 +120,9 @@ function curl(args, input, timeoutMs = 30000) {
         error.code = code === 7 ? "ECONNREFUSED" : code === 6 ? "ENOTFOUND" : `CURL_EXIT_${code ?? "UNKNOWN"}`;
         return finish(error);
       }
-      const separator = out.lastIndexOf("\n");
-      const status = Number(out.slice(separator + 1));
+      const out = Buffer.concat(chunks);
+      const separator = out.lastIndexOf(0x0a);
+      const status = Number(out.toString("ascii", separator + 1));
       if (separator < 0 || !Number.isInteger(status) || status < 100) return finish(new TelegramBridgeError("protocol", "CURL_INVALID_HTTP_STATUS"));
       if (status < 200 || status >= 300) return finish(new TelegramBridgeError("http", "TELEGRAM_HTTP_ERROR", status));
       finish(null, out.slice(0, separator));
@@ -132,7 +132,7 @@ function curl(args, input, timeoutMs = 30000) {
 
 function telegramResult(out) {
   let data;
-  try { data = JSON.parse(out); } catch { throw new TelegramBridgeError("protocol", "TELEGRAM_INVALID_JSON"); }
+  try { data = JSON.parse(out.toString("utf8")); } catch { throw new TelegramBridgeError("protocol", "TELEGRAM_INVALID_JSON"); }
   if (data?.ok !== true) {
     if (Number.isInteger(data?.error_code)) throw new TelegramBridgeError("http", "TELEGRAM_API_ERROR", data.error_code);
     throw new TelegramBridgeError("protocol", "TELEGRAM_NOT_OK");
@@ -147,6 +147,25 @@ async function getUpdates(offset) {
   const result = telegramResult(await curl(["-x", cfg.proxy, url], undefined, (wait + 15) * 1000));
   if (!Array.isArray(result)) throw new TelegramBridgeError("protocol", "TELEGRAM_INVALID_UPDATES");
   return result;
+}
+
+async function downloadImage(fileId) {
+  try {
+    const query = new URLSearchParams({ file_id: fileId });
+    const file = telegramResult(await curl(["-x", cfg.proxy, `${cfg.apiBase}/bot${cfg.token}/getFile?${query}`]));
+    if (file?.file_size > MAX_TELEGRAM_IMAGE_BYTES) throw new TelegramBridgeError("image", "TELEGRAM_IMAGE_TOO_LARGE");
+    const segments = typeof file?.file_path === "string" ? file.file_path.split("/") : [];
+    if (!segments.length || segments.some((segment) => !segment || segment === "." || segment === "..")) {
+      throw new TelegramBridgeError("image", "TELEGRAM_IMAGE_UNAVAILABLE");
+    }
+    const remote = segments.map(encodeURIComponent).join("/");
+    return await curl(["-x", cfg.proxy, "--max-filesize", String(MAX_TELEGRAM_IMAGE_BYTES),
+      `${cfg.apiBase}/file/bot${cfg.token}/${remote}`]);
+  } catch (error) {
+    if (error?.code === "CURL_EXIT_63" || error?.status === 413) throw new TelegramBridgeError("image", "TELEGRAM_IMAGE_TOO_LARGE");
+    if ([400, 404, 410].includes(error?.status)) throw new TelegramBridgeError("image", "TELEGRAM_IMAGE_UNAVAILABLE");
+    throw error;
+  }
 }
 
 /** One chunk per call; the existing journal alone owns retry/ACK progress.
@@ -177,6 +196,7 @@ async function main() {
     const bridge = createTelegramBridge({
       api: createTelegramClient({ baseUrl: `http://127.0.0.1:${cfg.guiPort}`, token: cfg.guiToken }),
       getUpdates,
+      downloadImage,
       send: sendMessage,
       store,
       allowFrom: cfg.allowFrom,

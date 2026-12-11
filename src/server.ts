@@ -4,6 +4,7 @@ import path from "node:path";
 import type { ConversationInput } from "./requests.ts";
 import { normalizeSource, type ReplySource } from "./protocol.ts";
 import { StreamingRedactor } from "./redact.ts";
+import { IMAGE_TYPES, MAX_IMAGE_BYTES, imageExtension, saveUploadedImage, uploadedImageRef } from "./uploads.ts";
 
 interface DelegationAPI {
   submit: (input: Record<string, unknown>) => unknown;
@@ -379,16 +380,13 @@ export class GuiServer {
       res.end("文件不存在");
       return;
     }
-    const ext = path.extname(abs).toLowerCase();
+    const ext = path.extname(abs).slice(1).toLowerCase();
     const type =
-      ext === ".png" ? "image/png"
-      : ext === ".jpg" || ext === ".jpeg" ? "image/jpeg"
-      : ext === ".gif" ? "image/gif"
-      : ext === ".webp" ? "image/webp"
-      : ext === ".svg" ? "image/svg+xml"
-      : ext === ".pdf" ? "application/pdf"
-      : ext === ".json" ? "application/json"
-      : ext === ".md" || ext === ".txt" ? "text/plain; charset=utf-8"
+      Object.hasOwn(IMAGE_TYPES, ext) ? IMAGE_TYPES[ext as keyof typeof IMAGE_TYPES]
+      : ext === "svg" ? "image/svg+xml"
+      : ext === "pdf" ? "application/pdf"
+      : ext === "json" ? "application/json"
+      : ext === "md" || ext === "txt" ? "text/plain; charset=utf-8"
       : "application/octet-stream";
     res.writeHead(200, { "content-type": type, "cache-control": "no-store" });
     const stream = createReadStream(file, { fd, autoClose: true });
@@ -442,7 +440,18 @@ export class GuiServer {
     const raw = url.searchParams.get("name") ?? "upload.bin";
     const name = path.basename(raw).replace(/[\\/:*?"<>|\u0000-\u001f]+/g, "_").slice(0, 120) || "upload.bin";
     const buf = await this.readBody(req);
-    if (buf.length === 0) return this.json(res, { ok: false, error: "空文件" });
+    if (buf.length === 0) return this.json(res, { ok: false, error: "空文件" }, 400);
+    const ext = imageExtension(buf);
+    if (ext) {
+      if (buf.length > MAX_IMAGE_BYTES) return this.json(res, { ok: false, error: "图片大小超过 20 MB" }, 413);
+      const file = saveUploadedImage(this.deps.uploadDir, buf, ext);
+      const image = uploadedImageRef(this.deps.workspace, this.deps.uploadDir, file);
+      return this.json(res, { ok: true, path: file, name, image });
+    }
+    if (url.searchParams.get("image") === "1" || req.headers["content-type"]?.startsWith("image/")
+        || Object.hasOwn(IMAGE_TYPES, path.extname(name).slice(1).toLowerCase())) {
+      return this.json(res, { ok: false, error: "无法识别图片，请发送 PNG、JPEG、GIF、WebP 或 BMP" }, 415);
+    }
     mkdirSync(this.deps.uploadDir, { recursive: true });
     const file = path.join(this.deps.uploadDir, `${Date.now()}-${Math.random().toString(36).slice(2, 6)}-${name}`);
     writeFileSync(file, buf);

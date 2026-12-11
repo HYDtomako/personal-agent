@@ -588,6 +588,32 @@ syncBuiltinESMExports();
       console.log(`   普通聊天 request=${accepted.id}；fakePi=1 次；chatstore=2 条；outbox=1 条；CA=0`);
     });
     if (failures.some((failure) => failure.name.startsWith("真实 main 串接"))) console.error(`main fixture 日志\n${fixture.output}`);
+    await check("网页和 Telegram 的纯图片请求都传给 Pi 并写入网页历史，重传复用同一路径", async () => {
+      const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jP8sAAAAASUVORK5CYII=", "base64");
+      const upload = async (name) => expectStatus(await api(`/api/upload?image=1&name=${name}`, { method: "POST", raw: png }), 200, "上传图片");
+      const image = await upload("clipboard");
+      assert.match(image.image, /^attachments\/images\/[a-f0-9]{64}\.png$/);
+      assert.equal((await upload("telegram.jpg")).path, image.path);
+      assert.deepEqual(readFileSync(image.path), png);
+      const file = await fetch(`http://127.0.0.1:${port}/api/file?p=${encodeURIComponent(image.image)}`, { headers: { "x-token": token } });
+      assert.equal(file.headers.get("content-type"), "image/png");
+      assert.deepEqual(Buffer.from(await file.arrayBuffer()), png);
+      assert.equal((await api("/api/upload?image=1&name=invalid.png", { method: "POST", raw: "not an image" })).status, 415);
+
+      const send = { text: "", uploads: [image.path] };
+      const local = expectStatus(await api("/api/send", { method: "POST", body: send }), 202, "网页纯图");
+      const source = { channel: "telegram", chatId: "42" };
+      const telegram = expectStatus(await api("/api/requests", { method: "POST", body: { ...send, source } }), 202, "Telegram 纯图");
+      for (const requestId of [local.requestId, telegram.request.id]) {
+        assert.equal((await terminalRequest(api, requestId)).status, "completed");
+        const call = jsonLines(callsFile).find((entry) => entry.requestId === requestId);
+        assert(call.args.includes("@" + image.path));
+        const { body: history } = await api("/api/history?n=10");
+        const user = history.find((record) => record.id === `user:${requestId}`);
+        assert.equal(user.text, "");
+        assert.deepEqual(user.meta.images, [image.image]);
+      }
+    });
   } finally {
     await stopFixture(fixture);
   }

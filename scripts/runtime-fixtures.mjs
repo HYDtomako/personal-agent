@@ -51,6 +51,15 @@ if (mode === 'unicode') {
   setInterval(() => {},1000);
 } else if (mode === 'oversize') {
   process.stdout.write('x'.repeat(2000001)); setInterval(() => {},1000);
+} else if (mode === 'large-image' || mode === 'large-image-with-oversize-text') {
+  const message = { role: 'user', content: [
+    { type: 'image', mimeType: 'image/png', data: 'A'.repeat(2400000) },
+    { type: 'text', text: mode === 'large-image' ? 'look' : 'x'.repeat(2000001) },
+  ] };
+  send({ type: 'message_start', message });
+  const result = reply('image received');
+  result.messages.unshift(message);
+  send(result);
 } else if (mode === 'timeout' || mode === 'cancel') {
   send({type:'message_update',assistantMessageEvent:{type:'text_delta',delta:'started'}});
   setInterval(() => {},1000);
