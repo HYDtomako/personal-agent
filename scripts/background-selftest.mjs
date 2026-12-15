@@ -473,7 +473,23 @@ const id = process.env.PI_REQUEST_ID;
 if (!id) throw new Error("fakePi requires PI_REQUEST_ID; this fixture only permits ordinary PA requests");
 appendFileSync(${JSON.stringify(callsFile)}, JSON.stringify({ requestId: id, cwd: process.cwd(), args: process.argv.slice(2), pid: process.pid }) + "\\n");
 const text = "fakePi echoed PI_REQUEST_ID=" + id;
-process.stdout.write(JSON.stringify({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text }] }] }) + "\\n");
+const mode = process.env.PI_REQUEST_TEXT;
+if (mode?.startsWith("fixture-cua-")) {
+  const file = process.argv[process.argv.indexOf("--session") + 1];
+  const toolName = "mcp__cua_driver__get_window_state";
+  const toolCallId = "cua-" + id;
+  const content = [{ type: "text", text: "[7] Button Apply" }, { type: "image", mimeType: "image/png", data: "aW1hZ2U=" }];
+  appendFileSync(file, JSON.stringify({ type: "message", id, message: { role: "toolResult", toolName, toolCallId, content } }) + "\\n");
+  if (mode === "fixture-cua-failure") process.exit(77);
+  console.log(JSON.stringify({ type: "tool_execution_start", toolName, toolCallId }));
+}
+if (mode === "fixture-cua-output-limit") {
+  // Flush an unterminated final event. PiRunner checks it on close without needing to kill a live fixture.
+  const content = [{ type: "text", text: "x".repeat(2000001) }];
+  process.stdout.write(JSON.stringify({ type: "agent_end", messages: [{ role: "assistant", content }] }));
+} else {
+  process.stdout.write(JSON.stringify({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text }] }] }) + "\\n");
+}
 `);
   // Keep production files byte-for-byte unchanged. A test-only import guard
   // refuses every subprocess except our exact fakePi, including an accidental
@@ -612,6 +628,21 @@ syncBuiltinESMExports();
         const user = history.find((record) => record.id === `user:${requestId}`);
         assert.equal(user.text, "");
         assert.deepEqual(user.meta.images, [image.image]);
+      }
+    });
+    await check("PA 成功或失败后清除 CUA 图片，保留控件树并明确提示输出超限", async () => {
+      const sessionFile = path.join(root, "memory", "user-background-selftest-user.jsonl");
+      for (const [text, status] of [["fixture-cua-success", "completed"], ["fixture-cua-failure", "failed"], ["fixture-cua-output-limit", "failed"]]) {
+        const { request } = expectStatus(await api("/api/requests", { method: "POST", body: { text } }), 202, text);
+        const result = await terminalRequest(api, request.id);
+        assert.equal(result.status, status);
+        if (text === "fixture-cua-output-limit") {
+          assert.equal(result.reply, "PA 本轮因单条输出过大而停止，结果尚未确认。");
+          assert.match(result.error, /pi 单条输出事件过大/);
+        }
+        const entry = jsonLines(sessionFile).find((item) => item.id === request.id);
+        assert.deepEqual(entry?.message?.content, [{ type: "text", text: "[7] Button Apply" }]);
+        assert.equal(entry?.message?.toolCallId, "cua-" + request.id);
       }
     });
   } finally {

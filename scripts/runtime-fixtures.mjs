@@ -60,6 +60,21 @@ if (mode === 'unicode') {
   const result = reply('image received');
   result.messages.unshift(message);
   send(result);
+} else if (mode === 'tool-images' || mode === 'tool-image-with-oversize-text' || mode === 'tool-images-over-total-limit') {
+  const image = { type: 'image', mimeType: 'image/png', data: 'A'.repeat(2400000) };
+  const text = mode === 'tool-image-with-oversize-text' ? 'x'.repeat(2000001) : 'screenshot captured';
+  const result = { content: [{ type: 'text', text }, image] };
+  const tool = { toolCallId: 'screenshot', toolName: 'screenshot' };
+  const message = { role: 'toolResult', ...tool, content: result.content };
+  send({ type: 'tool_execution_start', ...tool });
+  send({ type: 'tool_execution_update', ...tool, partialResult: result });
+  send({ type: 'tool_execution_end', ...tool, result, isError: false });
+  send({ type: 'message_end', message });
+  const done = reply('settings verified');
+  const count = mode === 'tool-images-over-total-limit' ? 15 : 4;
+  done.messages.unshift(...Array(count).fill(message));
+  send({ type: 'turn_end', message: done.messages.at(-1), toolResults: done.messages.slice(0, -1) });
+  send(done);
 } else if (mode === 'timeout' || mode === 'cancel') {
   send({type:'message_update',assistantMessageEvent:{type:'text_delta',delta:'started'}});
   setInterval(() => {},1000);
