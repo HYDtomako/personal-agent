@@ -101,6 +101,18 @@ test("large echoed user images preserve the final reply and do not raise the lim
   assert.equal(tooMuchText.metrics.stopReason, "output_limit");
 });
 
+test("large tool screenshots preserve tool completion and the reply across Pi events", { timeout: 15000 }, async (t) => {
+  const runner = runnerFixture(t);
+  const events = [];
+  const result = await runner.run("tool-images", { onEvent: (event) => events.push(event) });
+  assert.equal(result.ok, true);
+  assert.equal(result.text, "settings verified");
+  assert.equal(events.find((event) => event.kind === "tool_end")?.detail, "screenshot captured [image]");
+  for (const mode of ["tool-image-with-oversize-text", "tool-images-over-total-limit"]) {
+    assert.equal((await runner.run(mode, {})).metrics.stopReason, "output_limit");
+  }
+});
+
 test("changing observations are not mistaken for a no-progress loop, and queued runs measure their wait", { timeout: 10000 }, async (t) => {
   const runner = runnerFixture(t, { maxRepeatedToolFailures: 2 });
   assert.equal((await runner.run("progress", {})).ok, true);

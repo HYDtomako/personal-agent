@@ -1,4 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { lstat, open, readFile, readdir, rename, unlink } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
 import path from "node:path";
 
 /**
@@ -6,7 +8,7 @@ import path from "node:path";
  *
  * 短期记忆就是每个用户的一份 Pi 会话文件（memory/user-<id>.jsonl）。
  * 上下文变长时，压缩由 Pi CLI 在这份文件内部完成；这里不改名、不另起摘要、不把摘要注回提示词。
- * 只有用户明确开新对话时，resetSession 才把当前文件改名挪进 archive/，更早的归档原样保留。
+ * 用户明确开新对话时，resetSession 把当前文件改名挪进 archive/。主服务在轮次之间清理 CUA 临时图像。
  *
  * 长期事实库：JSONL，由 pi 的 remember/recall/forget 工具直接读写
  * （workspace/.pi/extensions/memory-tools.ts）——**文件路径与格式必须与扩展保持一致**，
@@ -35,6 +37,51 @@ const DEFAULT_INJECT_CHARS = 800; // 每轮注入长期记忆的字符上限
 const DEFAULT_MIN_RELEVANCE = 0.2; // 注入的相关度门槛：问题词组被条目覆盖的比例
 const LT_MERGE_THRESHOLD = 60; // 超过此条数触发自动合并
 const LT_MERGE_TARGET = 40; // 合并后目标条数
+export const CUA_TOOL_PREFIX = "mcp__cua_driver__";
+const SESSION_ARCHIVE_STAMP = /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z\.jsonl$/;
+
+async function removeCuaImages(file: string): Promise<number> {
+  const original = await lstat(file, { bigint: true });
+  if (!original.isFile()) throw new Error("会话路径不是普通文件");
+  const raw = await readFile(file, "utf8");
+  const lines = raw.split("\n");
+  let removed = 0;
+  for (let index = 0; index < lines.length; index++) {
+    const line = lines[index];
+    if (!line.includes(CUA_TOOL_PREFIX) || !line.includes('"image"')) continue;
+    const record = JSON.parse(line);
+    const message = record?.message;
+    if (record?.type !== "message" || message?.role !== "toolResult" || typeof message.toolName !== "string"
+        || !message.toolName.startsWith(CUA_TOOL_PREFIX) || !Array.isArray(message.content)) continue;
+    const content = message.content.filter((part: { type?: string } | null) => part?.type !== "image");
+    if (content.length === message.content.length) continue;
+    removed += message.content.length - content.length;
+    message.content = content.length ? content : [{ type: "text", text: "（本轮临时截图已清理。）" }];
+    lines[index] = JSON.stringify(record) + (line.endsWith("\r") ? "\r" : "");
+  }
+  if (!removed) return 0;
+
+  const temporary = path.join(path.dirname(file), `.${path.basename(file)}.${randomUUID()}.tmp`);
+  const handle = await open(temporary, "wx", Number(original.mode & 0o777n));
+  let replaced = false;
+  try {
+    try {
+      await handle.writeFile(lines.join("\n"), "utf8");
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    const current = await lstat(file, { bigint: true });
+    if (current.dev !== original.dev || current.ino !== original.ino || current.size !== original.size || current.mtimeNs !== original.mtimeNs) {
+      throw new Error("会话文件正在变化，不能替换");
+    }
+    await rename(temporary, file);
+    replaced = true;
+    return removed;
+  } finally {
+    if (!replaced) await unlink(temporary).catch(() => {});
+  }
+}
 
 export class MemoryStore {
   readonly archiveDir: string;
@@ -53,6 +100,36 @@ export class MemoryStore {
   /** 该用户的 Pi 会话文件。不创建、不改名、不估计体积。压缩由 Pi 在这份文件内部完成。 */
   async sessionFor(userId: string): Promise<{ file: string }> {
     return { file: path.join(this.opts.dir, `user-${userId}.jsonl`) };
+  }
+
+  /** 调用方须等 Pi 退出并独占会话。启动时额外清理同一用户的归档。 */
+  async clearSessionScreenshots(userId: string, includeArchives = false): Promise<boolean> {
+    const { file } = await this.sessionFor(userId);
+    const clean = async (target: string): Promise<boolean> => {
+      try {
+        const count = await removeCuaImages(target);
+        if (count) this.opts.log(`[memory] 已清理 ${path.basename(target)} 中 ${count} 个 CUA 临时图片`);
+        return true;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code === "ENOENT" && !existsSync(target)) return true;
+        this.opts.log(`[memory] 无法清理 ${path.basename(target)} 中的 CUA 临时图片:`, error instanceof Error ? error.message : String(error));
+        return false;
+      }
+    };
+    const currentClean = await clean(file);
+    if (includeArchives) {
+      const prefix = `user-${userId}-`;
+      try {
+        for (const entry of await readdir(this.archiveDir, { withFileTypes: true })) {
+          if (entry.isFile() && entry.name.startsWith(prefix) && SESSION_ARCHIVE_STAMP.test(entry.name.slice(prefix.length))) {
+            await clean(path.join(this.archiveDir, entry.name));
+          }
+        }
+      } catch (error) {
+        this.opts.log("[memory] 无法读取会话归档进行截图清理:", error instanceof Error ? error.message : String(error));
+      }
+    }
+    return currentClean;
   }
 
   /**

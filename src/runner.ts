@@ -72,18 +72,42 @@ interface Job extends RunOptions {
 
 const MAX_CAPTURE = 2_000_000; // 单条 JSON 事件的字符上限
 const MAX_IMAGE_EVENT = 32 * 1024 * 1024;
-const IMAGE_EVENT_TYPES = new Set(["message_start", "message_end", "turn_end", "agent_end", "agent_settled"]);
+const IMAGE_EVENT_TYPES = new Set([
+  "message_start", "message_update", "message_end", "turn_end", "agent_end", "agent_settled",
+  "tool_execution_update", "tool_execution_end",
+]);
 
-function echoedImageChars(event: Record<string, any>): number {
-  if (!IMAGE_EVENT_TYPES.has(event.type)) return 0;
-  const messages = Array.isArray(event.messages) ? event.messages : [event.message];
+function imageContentChars(content: unknown): number {
+  if (!Array.isArray(content)) return 0;
+  let chars = 0;
+  for (const part of content) {
+    if (part?.type === "image" && typeof part.mimeType === "string" && part.mimeType.startsWith("image/")
+        && typeof part.data === "string" && !/[^A-Za-z0-9+/=]/.test(part.data)) {
+      chars += part.data.length;
+    }
+  }
+  return chars;
+}
+
+function eventImageChars(event: Record<string, any>): number {
+  switch (event.type) {
+    case "tool_execution_update": return imageContentChars(event.partialResult?.content);
+    case "tool_execution_end": return imageContentChars(event.result?.content);
+    case "turn_end": return messageImageChars([event.message]) + messageImageChars(event.toolResults);
+    case "agent_end":
+    case "agent_settled": return messageImageChars(event.messages);
+    case "message_start":
+    case "message_update":
+    case "message_end": return messageImageChars([event.message]);
+    default: return 0;
+  }
+}
+
+function messageImageChars(messages: unknown): number {
+  if (!Array.isArray(messages)) return 0;
   let chars = 0;
   for (const message of messages) {
-    if (message?.role !== "user" || !Array.isArray(message.content)) continue;
-    for (const part of message.content) {
-      if (part?.type === "image" && typeof part.data === "string" && typeof part.mimeType === "string"
-          && part.mimeType.startsWith("image/")) chars += part.data.length;
-    }
+    if (message?.role === "user" || message?.role === "toolResult") chars += imageContentChars(message.content);
   }
   return chars;
 }
@@ -234,8 +258,8 @@ export class PiRunner {
         const parsed = JSON.parse(line);
         if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) event = parsed;
       } catch { /* 非 JSON 输出不交给事件处理器。 */ }
-      // Pi 会把用户图片的 Base64 随事件原样回传。回显之外的内容仍使用原有上限。
-      if (line.length > MAX_CAPTURE && line.length - (event ? echoedImageChars(event) : 0) > MAX_CAPTURE) {
+      // 截图会出现在工具回传和整轮汇总中。图片数据单独计量，文本和其他字段仍受原上限约束。
+      if (line.length > MAX_CAPTURE && line.length - (event ? eventImageChars(event) : 0) > MAX_CAPTURE) {
         stopForOutputSize();
         return;
       }
