@@ -8,6 +8,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { mock } from "node:test";
 import { DelegationManager, selectBackgroundJobs } from "../src/delegations.ts";
 import { HerdrAdapter } from "../src/herdr.ts";
+import { loadConfig } from "../src/config.ts";
 
 // Real wall time only flushes promises/timers. All CA execution clocks are controllable.
 const delay = (ms = 15) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -853,12 +854,15 @@ try {
       return child;
     });
     syncBuiltinESMExports();
-    const adapter = new HerdrAdapter({ executable: "SELFTEST-MOCK-NOT-A-REAL-EXECUTABLE" });
+    const executable = "SELFTEST-MOCK-NOT-A-REAL-EXECUTABLE";
+    const adapter = new HerdrAdapter({ executable, agyModel: "gemini-4-neon-high", agyEffort: "high" });
     await adapter.ensureServer();
     assert.deepEqual(await adapter.createWorkspace({ cwd: "D:/fake", label: "fake; & not shell" }), { workspaceId: "mock-workspace", paneId: "mock-pane" });
     await adapter.startAgent({ name: "mock-agent", worker: "kimi", paneId: "mock-pane" });
     assert.equal(paneReads, 2);
     await adapter.startAgent({ name: "mock-other", worker: "codex", paneId: "mock-pane" });
+    await adapter.startAgent({ name: "mock-agy", worker: "antigravity", paneId: "mock-pane" });
+    await new HerdrAdapter({ executable }).startAgent({ name: "mock-agy-default", worker: "agy", paneId: "mock-pane" });
     assert.equal(paneReads, 2, "non-Kimi startup does not wait for a Kimi UI");
     await adapter.prompt("mock-agent", "task; & not shell");
     assert.equal((await adapter.listAgents())[0].terminal_id, "opaque");
@@ -869,6 +873,14 @@ try {
     const starts = calls.filter((call) => call.args[0] === "agent" && call.args[1] === "start");
     assert.deepEqual(starts[0].args, ["agent", "start", "mock-agent", "--kind", "kimi", "--pane", "mock-pane", "--timeout", "60000", "--", "--auto"]);
     assert(!starts[1].args.includes("--auto"));
+    assert.deepEqual(starts[2].args, [
+      "agent", "start", "mock-agy", "--kind", "agy", "--pane", "mock-pane", "--timeout", "60000", "--",
+      "--dangerously-skip-permissions", "--model", "gemini-4-neon-high", "--effort", "high",
+    ]);
+    assert.deepEqual(starts[3].args, [
+      "agent", "start", "mock-agy-default", "--kind", "agy", "--pane", "mock-pane", "--timeout", "60000", "--",
+      "--dangerously-skip-permissions",
+    ]);
     assert(!calls.some((call) => call.args.includes("--wait") || call.args.includes("--yolo")));
     assert(calls.every((call) => call.options.shell === false));
     assert(calls.some((call) => JSON.stringify(call.args) === JSON.stringify(["workspace", "close", "mock-workspace"])));
@@ -1621,6 +1633,44 @@ try {
     const jobs = [active, oldNotified, recentPending, oldNamed];
     assert.deepEqual(selectBackgroundJobs(jobs, "继续", now).map((job) => job.id), ["ca-active", "ca-recent-pending"]);
     assert.deepEqual(selectBackgroundJobs(jobs, "重试 ca-named-old", now).map((job) => job.id), ["ca-active", "ca-named-old", "ca-recent-pending"]);
+  });
+
+  await check("Antigravity 别名规范化、去重、配置校验与 workspace trust / agy login 阻塞识别", async () => {
+    const f = fixture({ defaultWorker: "antigravity" });
+    const first = f.manager.submit({ task: "agy alias task", cwd: f.a }, { source, requestId: "agy-dedupe" });
+    const second = f.manager.submit({ task: "agy alias task", cwd: f.a, worker: "agy" }, { source, requestId: "agy-dedupe" });
+    const third = f.manager.submit({ task: "agy alias task", cwd: f.a, worker: "ANTIGRAVITY-CLI" }, { source, requestId: "agy-dedupe" });
+    assert.equal(first.worker, "agy");
+    assert.equal(second.id, first.id);
+    assert.equal(third.id, first.id);
+    assert(first.name.startsWith("agy-"));
+
+    const cfgPath = path.join(f.root, "agy-config.json");
+    const baseCfg = { agent: { userId: "me" }, gui: { host: "127.0.0.1", port: 8787 }, pi: { command: "node", args: [], thinking: "minimal" } };
+    fs.writeFileSync(cfgPath, JSON.stringify({ ...baseCfg, delegations: { defaultWorker: "Antigravity", agyModel: "gemini-4-neon-high", agyEffort: "XHigh" } }));
+    const loaded = loadConfig(cfgPath);
+    assert.equal(loaded.delegations.defaultWorker, "agy");
+    assert.equal(loaded.delegations.agyModel, "gemini-4-neon-high");
+    assert.equal(loaded.delegations.agyEffort, "xhigh");
+
+    fs.writeFileSync(cfgPath, JSON.stringify({ ...baseCfg, delegations: { agyEffort: "extra" } }));
+    assert.throws(() => loadConfig(cfgPath), /delegations\.agyEffort/);
+    fs.writeFileSync(cfgPath, JSON.stringify({ ...baseCfg, delegations: { agyModel: "bad model with spaces" } }));
+    assert.throws(() => loadConfig(cfgPath), /delegations\.agyModel/);
+    fs.writeFileSync(cfgPath, JSON.stringify({ ...baseCfg, delegations: { defaultWorker: "bad worker" } }));
+    assert.throws(() => loadConfig(cfgPath), /delegations\.defaultWorker/);
+
+    for (const phrase of ["Do you trust this workspace?", "Not authenticated. Run agy login to continue."]) {
+      const bf = fixture();
+      bf.manager.start();
+      const job = await running(bf, bf.submit(bf.a, { worker: "agy" }));
+      bf.adapter.outputs.set(job.paneId, phrase);
+      await until(() => bf.manager.get(job.id).lastOutput === phrase, "agy blocker snapshot recorded");
+      await bf.advance(31_000);
+      assert.equal(bf.manager.get(job.id).status, "needs_attention", phrase);
+      assert.equal(bf.manager.get(job.id).attentionReason, "blocked", phrase);
+      bf.manager.stop();
+    }
   });
 
   console.log(`PASS ${passed} delegation selftests; fake adapters/clocks only, no real herdr or model calls`);

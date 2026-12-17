@@ -15,6 +15,7 @@ import { acquireInstance } from "../app/runtime.mjs";
 import { ConversationQueue, type ConversationInput, type ConversationRequest, type ConversationResult } from "./requests.ts";
 import { NotificationStore } from "./notifications.ts";
 import { DelegationManager, selectBackgroundJobs, type DelegationJob } from "./delegations.ts";
+import { HerdrAdapter } from "./herdr.ts";
 import { normalizeSource, type ReplySource } from "./protocol.ts";
 import { createHash } from "node:crypto";
 import { ProjectDelivery, type DeliveryRecord, type ReviewResult } from "./project-delivery.ts";
@@ -231,8 +232,13 @@ const deliveryPipeline = new DeliveryPipeline({
   onChange: () => broadcastJobs(),
 });
 const delegations = new DelegationManager({
+  adapter: new HerdrAdapter({
+    agyModel: config.delegations?.agyModel,
+    agyEffort: config.delegations?.agyEffort,
+  }),
   delivery: projects,
   deliveryMode: config.delegations?.mode ?? "direct",
+  defaultWorker: config.delegations?.defaultWorker,
   file: path.join(root, "memory", "delegations.json"),
   resultsDir: path.join(root, "memory", "delegation-results"),
   timeoutMs: delegationTimeoutMs,

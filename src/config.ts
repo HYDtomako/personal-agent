@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import { normalizeWorkerName } from "./herdr.ts";
 import type { ScheduledTask } from "./tasks.ts";
 
 /**
@@ -56,6 +57,12 @@ export interface AgentConfig {
   delegations?: {
     /** direct（默认）：CA 直接在原项目修改；worktree：隔离树 + 回写。 */
     mode?: "direct" | "worktree";
+    /** 派发未指定 worker 时使用的 Herdr 执行器，默认 kimi；支持 agy（Antigravity CLI）。 */
+    defaultWorker?: string;
+    /** 可选：只覆盖 PA 派发的 Antigravity CLI（agy）会话所用模型。 */
+    agyModel?: string;
+    /** 可选：只覆盖 PA 派发的 Antigravity CLI（agy）会话所用推理强度（none/low/medium/high/xhigh/max）。 */
+    agyEffort?: string;
     timeoutMs?: number;
     maxTimeoutMs?: number;
     idleWarningMs?: number;
@@ -145,6 +152,27 @@ export function loadConfig(path: string): AgentConfig {
   }
   if (cfg.delegations?.mode !== undefined && !["direct", "worktree"].includes(cfg.delegations.mode)) {
     throw new Error(`config ${path}: delegations.mode 只能是 direct 或 worktree`);
+  }
+  if (cfg.delegations?.defaultWorker !== undefined) {
+    const worker = cfg.delegations.defaultWorker;
+    if (typeof worker !== "string" || !/^[a-z0-9][a-z0-9_-]{0,39}$/i.test(worker.trim())) {
+      throw new Error(`config ${path}: delegations.defaultWorker 必须是有效的执行器名称`);
+    }
+    cfg.delegations.defaultWorker = normalizeWorkerName(worker);
+  }
+  if (cfg.delegations?.agyModel !== undefined) {
+    const model = cfg.delegations.agyModel;
+    if (typeof model !== "string" || !/^[a-z0-9][a-z0-9._:/-]{0,127}$/i.test(model.trim())) {
+      throw new Error(`config ${path}: delegations.agyModel 必须是有效的模型 ID`);
+    }
+    cfg.delegations.agyModel = model.trim();
+  }
+  if (cfg.delegations?.agyEffort !== undefined) {
+    const effort = cfg.delegations.agyEffort;
+    if (typeof effort !== "string" || !/^(?:none|low|medium|high|xhigh|max)$/i.test(effort.trim())) {
+      throw new Error(`config ${path}: delegations.agyEffort 必须是有效的推理强度（none/low/medium/high/xhigh/max）`);
+    }
+    cfg.delegations.agyEffort = effort.trim().toLowerCase();
   }
   validateTelegram(cfg, path);
   return cfg;
