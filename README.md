@@ -114,6 +114,28 @@ PA 通过 Herdr 原生接入 Google Antigravity CLI（`herdr agent start <name> 
 3. 单次委派传 `worker: "agy"`（传 `"antigravity"` / `"antigravity-cli"` 会自动规范化为 `agy`）。PA 启动 `agy` 时自动透传 `--dangerously-skip-permissions`（仍遵守 `~/.gemini/antigravity-cli/settings.json` 中的显式 Deny 规则），避免写入外部结果报告文件时卡在审批弹窗。
 4. 可在 `config.json` 的 `delegations` 下配置 `"defaultWorker": "agy"`，以及可选的 `"agyModel"` 和 `"agyEffort"`（`none`/`low`/`medium`/`high`/`xhigh`/`max`），修改后重启 PA 生效。
 
+## 历史会话检索（Obelisk）
+
+后台 CA 执行项目时，可以用 [Obelisk](https://github.com/tommy0103/obelisk) 把这个项目分散在不同 CA 里的历史会话当作数据源。它把各 coding agent 的本地会话记录统一索引进一个 SQLite 库（`~/.obelisk/obelisk.sqlite`），agent 现场写一小段 JS 查询索引、拿到证据再回答。
+
+适合这类问题：
+
+- 这个文件之前是哪次会话改的，为什么这么改
+- 上次那个报错最后是怎么修的
+- 之前讨论过哪些方案、定过什么约定
+
+安装（需要 Node.js 22.13+）：
+
+```bash
+npm install -g @obelisk-apps/cli
+obelisk install   # 把 skill 装到检测到的 agent 目录
+obelisk --build   # 建立本地索引
+```
+
+PA 这边只索引 Codex 和 Antigravity CLI 两个来源：`~/.obelisk/settings.json` 的 `providerRoots` 把其余来源指向空目录；`obelisk --build` 之后可以在 `~/.obelisk/obelisk.sqlite` 的 `sessions.source` 里确认只有这两类会话。skill 装在 `~/.agents/skills/obelisk`（Codex）和 `~/.gemini/config/skills/obelisk`（Antigravity CLI）。
+
+它挂在 CA 那一侧，PA 本身不调用也不需要在配置里启用：`agent_dispatch` 派出的 CA 能看到这个 skill，遇到和“之前/上次”有关的问题会自己去查（`obelisk --search` / `obelisk --query`）。
+
 ## 委派执行模式
 
 默认 `delegations.mode = "direct"`：`agent_dispatch` 把原项目目录直接交给 CA，CA 在原项目里修改；不创建隔离树、不做回写、不产生交付 hold。完成后主服务仍会独立验收并回传结果，但改动从 CA 动手那一刻起就已经在原项目里。这条路径适合个人项目和大多数日常修复；代价是 CA 的错误会直接落在原项目，回滚需要你自己用 Git/备份处理。
