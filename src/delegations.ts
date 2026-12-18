@@ -4,7 +4,7 @@ import {
   readFileSync, readSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import path from "node:path";
-import { HerdrAdapter } from "./herdr.ts";
+import { HerdrAdapter, normalizeWorkerName } from "./herdr.ts";
 import type { HerdrAdapterLike, HerdrAgent } from "./herdr.ts";
 import type { ReplySource } from "./protocol.ts";
 import type { DeliveryRecord, ProjectIdentity } from "./project-delivery.ts";
@@ -94,6 +94,8 @@ export interface DelegationManagerOptions {
   };
   /** 默认 worktree（兼容旧测试/旧配置）；生产入口显式传 direct。 */
   deliveryMode?: "direct" | "worktree";
+  /** 派发未指定 worker 时使用的默认 Herdr 执行器，默认 kimi。 */
+  defaultWorker?: string;
   maxConcurrent?: number;
   timeoutMs?: number;
   maxTimeoutMs?: number;
@@ -187,6 +189,7 @@ export class DelegationManager {
   private readonly adapter: HerdrAdapterLike;
   private readonly delivery?: DelegationManagerOptions["delivery"];
   private readonly deliveryMode: "direct" | "worktree";
+  private readonly defaultWorker: string;
   private readonly maxConcurrent: number;
   private readonly timeoutMs: number;
   private readonly maxTimeoutMs: number;
@@ -219,6 +222,7 @@ export class DelegationManager {
     this.adapter = opts.adapter ?? new HerdrAdapter();
     this.delivery = opts.delivery;
     this.deliveryMode = opts.deliveryMode ?? "worktree";
+    this.defaultWorker = normalizeWorkerName(opts.defaultWorker ?? "") || "kimi";
     this.maxConcurrent = positive(opts.maxConcurrent, 2, "maxConcurrent");
     this.maxTimeoutMs = Math.min(4 * HOUR, positive(opts.maxTimeoutMs, 4 * HOUR, "maxTimeoutMs"));
     this.timeoutMs = Math.min(this.maxTimeoutMs, positive(opts.timeoutMs, HOUR, "timeoutMs"));
@@ -256,7 +260,7 @@ export class DelegationManager {
     const task = input.task?.trim();
     if (!task || task.length > 100_000) throw new Error("task 必须是 1 至 100000 字符的任务描述");
     const location = canonical(input.cwd);
-    const worker = (input.worker?.trim() || "kimi").toLowerCase();
+    const worker = normalizeWorkerName(input.worker?.trim() || this.defaultWorker);
     if (!/^[a-z0-9][a-z0-9_-]{0,39}$/.test(worker)) throw new Error("worker 名称无效");
     const requestedName = input.name?.trim() || undefined;
     if (requestedName && !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(requestedName)) throw new Error("name 只允许 1 至 64 位字母、数字、连字符或下划线");
@@ -862,7 +866,7 @@ export class DelegationManager {
       const quietMs = now - Date.parse(current.lastProgressAt ?? current.startedAt!);
       // Only the CURRENT agent state / quiet tail can flag a blocker. Old test failures are not fatal.
       const tail = progressText(current.lastOutput).split(/\r?\n/).slice(-8).join("\n");
-      const blocker = /(?:authentication (?:failed|required)|provider\.auth_error|not logged in|please (?:log|sign) in|invalid api key|\bModel\b[^\r\n]{0,240}\bis not configured\b|approval required|awaiting (?:approval|permission)|Run this command\?|Apply these edits\?|trust this (?:folder|directory)|是否允许|等待授权|请先登录)/i.test(tail)
+      const blocker = /(?:authentication (?:failed|required)|provider\.auth_error|not logged in|please (?:log|sign) in|\bagy\s+login\b|invalid api key|\bModel\b[^\r\n]{0,240}\bis not configured\b|approval required|awaiting (?:approval|permission)|Run this command\?|Apply these edits\?|trust this (?:folder|directory|workspace)|是否允许|等待授权|请先登录)/i.test(tail)
         || (/\b403\b/.test(tail) && /\bsubscription\b/i.test(tail) && /\bKimi\s+Code\b/i.test(tail));
       if ((status === "blocked" || (output.status === "fulfilled" && blocker)) && quietMs >= QUIET_BLOCKED_MS) {
         this.attention(id, "blocked", "当前 CA 可能停在认证或审批界面；需要关注，未自动确认或终止任务。");

@@ -32,6 +32,12 @@ export interface HerdrAdapterLike {
   closeWorkspace(workspaceId: string): Promise<void>;
 }
 
+export function normalizeWorkerName(worker: string): string {
+  const normalized = worker.trim().toLowerCase();
+  if (normalized === "antigravity" || normalized === "antigravity-cli") return "agy";
+  return normalized;
+}
+
 type CliResult = { stdout: string; stderr: string; code: number };
 const CURRENT = process.env.HERDR_EXE?.trim()
   || path.join(os.homedir(), ".herdr", "packages", "standalone", "current", process.platform === "win32" ? "herdr.exe" : "herdr");
@@ -67,10 +73,14 @@ function checked(result: CliResult): Record<string, any> | undefined {
 /** Parameter-array CLI only; killing a timed-out CLI never kills the herdr server. */
 export class HerdrAdapter implements HerdrAdapterLike {
   private readonly executable: string;
+  private readonly agyModel?: string;
+  private readonly agyEffort?: string;
   private serverStart?: Promise<void>;
 
-  constructor(opts: { executable?: string } = {}) {
+  constructor(opts: { executable?: string; agyModel?: string; agyEffort?: string } = {}) {
     this.executable = opts.executable ?? (existsSync(CURRENT) ? CURRENT : "herdr");
+    this.agyModel = opts.agyModel;
+    this.agyEffort = opts.agyEffort;
   }
 
   private run(args: string[], timeoutMs = 20_000, executable = this.executable): Promise<CliResult> {
@@ -152,14 +162,22 @@ export class HerdrAdapter implements HerdrAdapterLike {
   }
 
   async startAgent(input: { name: string; worker: string; paneId: string; cwd?: string }): Promise<void> {
+    const worker = normalizeWorkerName(input.worker);
     // Native directory trust persists independently of MCP contents. Check on EVERY
     // Kimi launch, not just when its Trust menu happens to be visible.
-    const safeCwd = input.worker === "kimi" && input.cwd !== undefined ? await this.checkKimiProject(input.cwd) : undefined;
-    const args = ["agent", "start", input.name, "--kind", input.worker, "--pane", input.paneId, "--timeout", "60000"];
+    const safeCwd = worker === "kimi" && input.cwd !== undefined ? await this.checkKimiProject(input.cwd) : undefined;
+    const args = ["agent", "start", input.name, "--kind", worker, "--pane", input.paneId, "--timeout", "60000"];
     // Kimi's --yolo still prompts. --auto is the explicitly authorised mode.
-    if (input.worker === "kimi") args.push("--", "--auto");
+    if (worker === "kimi") args.push("--", "--auto");
+    if (worker === "agy") {
+      // Unattended Antigravity CLI session: skip interactive tool permission prompts
+      // so PA tasks (including writing the external result report) do not block.
+      args.push("--", "--dangerously-skip-permissions");
+      if (this.agyModel) args.push("--model", this.agyModel);
+      if (this.agyEffort) args.push("--effort", this.agyEffort);
+    }
     const started = this.run(args, 80_000).then((result) => { checked(result); });
-    if (input.worker !== "kimi") { await started; return; }
+    if (worker !== "kimi") { await started; return; }
     const controller = new AbortController();
     try {
       // herdr may keep its start RPC pending until Trust is dismissed. Supervise

@@ -105,6 +105,15 @@ Telegram 使用 `POST /api/requests` 立即入队，接收和通知投递循环�
 
 升级运行中的服务需要 `node app/launch.ts --restart --no-window`，修改 `.pi/SYSTEM.md` 则下一轮生效。正常重启 PA 不重新派发已有 CA；先确认没有正在处理的 PA 对话，避免中断短轮次。
 
+### 接入 Antigravity CLI（`agy`）
+
+PA 通过 Herdr 原生接入 Google Antigravity CLI（`herdr agent start <name> --kind agy`）：
+
+1. 安装 `agy` CLI（Windows PowerShell：`irm https://antigravity.google/cli/install.ps1 | iex`）并完成登录（`agy login`；若本机已登录 Antigravity 桌面端通常会自动复用）。
+2. （可选）运行 `herdr integration install antigravity-cli`，让 Herdr 重启后仍能跟踪 `agy` 会话身份。
+3. 单次委派传 `worker: "agy"`（传 `"antigravity"` / `"antigravity-cli"` 会自动规范化为 `agy`）。PA 启动 `agy` 时自动透传 `--dangerously-skip-permissions`（仍遵守 `~/.gemini/antigravity-cli/settings.json` 中的显式 Deny 规则），避免写入外部结果报告文件时卡在审批弹窗。
+4. 可在 `config.json` 的 `delegations` 下配置 `"defaultWorker": "agy"`，以及可选的 `"agyModel"` 和 `"agyEffort"`（`none`/`low`/`medium`/`high`/`xhigh`/`max`），修改后重启 PA 生效。
+
 ## 委派执行模式
 
 默认 `delegations.mode = "direct"`：`agent_dispatch` 把原项目目录直接交给 CA，CA 在原项目里修改；不创建隔离树、不做回写、不产生交付 hold。完成后主服务仍会独立验收并回传结果，但改动从 CA 动手那一刻起就已经在原项目里。这条路径适合个人项目和大多数日常修复；代价是 CA 的错误会直接落在原项目，回滚需要你自己用 Git/备份处理。

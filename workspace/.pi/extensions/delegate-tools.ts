@@ -374,7 +374,7 @@ const SCHEMA_DISPATCH = {
     task: { type: "string", description: "完整任务：用户目标、允许改动范围、验收条件、必要上下文与项目规则；不得携带密钥" },
     cwd: { type: "string", description: "原项目目录（本机绝对路径）。默认 direct：CA 直接在这里修改，不创建隔离树或副本" },
     isolation: { type: "string", enum: ["direct", "worktree"], description: "默认 direct（直接改原项目）；只有用户明确要求隔离、或任务风险很高时才用 worktree" },
-    worker: { type: "string", description: "可选执行器，默认 kimi；只有用户明确要求才改用 claude/codex 等" },
+    worker: { type: "string", description: "可选执行器，默认使用后台配置（缺省 kimi）；用户明确要求时可传 claude/codex/agy（Antigravity CLI）等" },
     name: { type: "string", description: "可选任务名称，未填时由后台生成" },
     timeout_minutes: { type: "number", exclusiveMinimum: 0, maximum: MAX_TIMEOUT_MINUTES, default: DEFAULT_TIMEOUT_MINUTES, description: "CA 独立执行 deadline（分钟），默认 60，最大 240；不是 PA 等待时间" },
     wait_ms: { type: "number", description: "仅兼容旧调用，完全忽略；派发始终只等短 HTTP 接收回执，不等执行器启动或任务完成" },
