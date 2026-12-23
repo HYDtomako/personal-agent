@@ -6,11 +6,12 @@ import { loadConfig } from "./config.ts";
 import { captureChildOutput } from "./child-output.ts";
 import { PiRunner, type PiEvent } from "./runner.ts";
 import { CUA_TOOL_PREFIX, MemoryStore } from "./memory.ts";
-import { NotionMemory, NotionMemoryCache } from "./notion-memory.ts";
+import { buildMemoryToc, NotionMemory, NotionMemoryCache } from "./notion-memory.ts";
 import { ChatStore, type ChatMessage, type ChatMeta } from "./store.ts";
 import { ingestUploads, uploadedImageRef } from "./uploads.ts";
 import { GuiServer } from "./server.ts";
 import { TaskScheduler, type ScheduledTask } from "./tasks.ts";
+import { prepareDreamingPrompt } from "./dreaming.ts";
 import { acquireInstance } from "../app/runtime.mjs";
 import { ConversationQueue, type ConversationInput, type ConversationRequest, type ConversationResult } from "./requests.ts";
 import { NotificationStore } from "./notifications.ts";
@@ -165,9 +166,6 @@ const memory = new MemoryStore({
   log,
 });
 
-// 索引表 data source 允许 config 覆盖；未配置时 NotionMemory 内部回落到 DEFAULT_INDEX_DATA_SOURCE_ID
-const configIndexDataSourceId = (config.notion as Record<string, unknown> | undefined)?.indexDataSourceId;
-
 const notionMemory =
   notionKey && config.notion?.dataSourceId
     ? new NotionMemory({
@@ -175,10 +173,6 @@ const notionMemory =
         dataSourceId: config.notion.dataSourceId,
         timeoutMs: config.notion.timeoutMs,
         connectTimeoutMs: config.notion?.connectTimeoutMs,
-        // 索引表（data source）id：不填就走默认值
-        indexDataSourceId: typeof configIndexDataSourceId === "string" ? configIndexDataSourceId : undefined,
-        // 索引缓存标记：memory-tools 写完记忆会 touch 它，主进程据此丢弃目录缓存
-        indexDirtyFile: path.join(root, "data", "notion-memory-index.dirty"),
         log: (message) => log(message),
       })
     : undefined;
@@ -197,7 +191,14 @@ const notionCache = notionMemory
   : undefined;
 
 const store = new ChatStore(path.join(root, "memory", "chat.jsonl"));
-if (store.compact()) log("[store] 对话记录已压缩");
+function archiveChatHistory(): void {
+  try {
+    if (store.compactIfNeeded()) log("[store] 旧对话已归档，展示日志已裁剪");
+  } catch (error) {
+    log("[store] 未能裁剪对话记录，保留当前日志：", error instanceof Error ? error.message : String(error));
+  }
+}
+archiveChatHistory();
 
 const uploadDir = path.join(workspaceDir, "attachments");
 const notifications = new NotificationStore({ file: path.join(root, "memory", "notifications.json") });
@@ -218,7 +219,10 @@ const requests = new ConversationQueue({
     });
     if (saved.inserted) server.broadcast("user", saved.message);
   },
-  onSettled: settleRequest,
+  onSettled: async (request) => {
+    await settleRequest(request);
+    archiveChatHistory();
+  },
   log,
 });
 
@@ -330,8 +334,17 @@ const server = new GuiServer({
 const taskScheduler = new TaskScheduler(
   config.tasks ?? [],
   {
-    runSchedule: (prompt, task) =>
-      runner.run(
+    runSchedule: async (prompt, task) => {
+      if (task.dreaming) {
+        try {
+          const prepared = await prepareDreamingPrompt(root, prompt);
+          prompt = prepared.prompt;
+          log(`[tasks] ${task.name} dreaming 完成：${prepared.candidates} 条待整理纠错，报告 ${prepared.report}`);
+        } catch (error) {
+          return { ok: false, text: `dreaming 未完成，本轮未进入记忆整理。${error instanceof Error ? error.message : String(error)}` };
+        }
+      }
+      return runner.run(
         `[定时任务] 以下是预先设置并已授权的定时任务，直接执行。\n注意：你的输出会被系统直接发出去，直接输出内容即可。\n${prompt}`,
         {
           model: currentModelSpec(),
@@ -341,7 +354,8 @@ const taskScheduler = new TaskScheduler(
             if (e.kind === "tool_start") log(`[tasks] 工具 ${e.name}`);
           },
         },
-      ),
+      );
+    },
     sendTo: async (text) => {
       const { text: body, images } = resolveImages(redactSensitive(text));
       const msg = store.append({
@@ -364,6 +378,7 @@ const taskScheduler = new TaskScheduler(
     },
   },
   log,
+  { stateFile: path.join(root, "memory", "tasks-state.json") },
 );
 taskScheduler.start();
 
@@ -423,38 +438,38 @@ async function handleRequest(request: ConversationRequest): Promise<Conversation
       maxTotalChars: config.files?.maxTotalChars, pdftotext: config.files?.pdftotext,
     }) : { attach: [], notes: [], rejected: [] };
     let memoryLines: string[] = [];
-    let memoryIndex = "";
-    let memoryTotal = 0;
+    let memoryToc = "";
     let memorySource = "Notion 权威";
     try {
       if (notionCache && notionMemory) {
         const loaded = await notionCache.load();
-        memoryIndex = await notionMemory.indexText();
-        const sel = notionMemory.select(loaded.entries, request.text, {
-          maxInjectChars: config.memory?.maxInjectChars,
-          minRelevanceScore: config.memory?.minRelevanceScore,
-          indexText: memoryIndex,
+        const maxTocChars = (config.memory as { maxTocChars?: number } | undefined)?.maxTocChars;
+        const toc = buildMemoryToc(loaded.entries, {
+          sourceLabel: loaded.label,
+          ...(typeof maxTocChars === "number" && maxTocChars > 0 ? { maxChars: maxTocChars } : {}),
         });
-        memoryLines = sel.lines;
-        memoryTotal = sel.total;
+        memoryToc = toc.text;
         memorySource = loaded.label;
-        log(`[memory] ${loaded.label} 注入 ${memoryLines.length}/${memoryTotal} 条，目录 ${sel.index.length} 字${loaded.stale ? "（stale，本轮刷新失败）" : ""}`);
+        log(
+          `[memory] ${loaded.label} 生成目录 ${toc.included}/${toc.total} 条` +
+            `（taste=${toc.counts.taste} context=${toc.counts.context} project=${toc.counts.project} memory=${toc.counts.memory}` +
+            `${toc.skippedProfile ? ` skippedProfile=${toc.skippedProfile}` : ""}${toc.omitted ? ` omitted=${toc.omitted}` : ""}），` +
+            `${memoryToc.length} 字${loaded.stale ? "（stale，本轮刷新失败）" : ""}`,
+        );
       } else {
         const sel = memory.select(userId, request.text);
         memoryLines = sel.lines.map((line) => `- [archive] ${line.replace(/^- /, "")}`);
-        memoryTotal = sel.total;
         memorySource = "本地归档（Notion 未配置）";
       }
     } catch (error) {
       log("[memory] Notion 实时与快照均不可用，降级到本地冻结归档:", error instanceof Error ? error.message : error);
       const sel = memory.select(userId, request.text);
       memoryLines = sel.lines.map((line) => `- [archive] ${line.replace(/^- /, "")}`);
-      memoryTotal = sel.total;
       memorySource = "本地归档兜底（Notion 不可用）";
     }
     const background: string[] = [];
-    if (memoryIndex) background.push(`[记忆目录（索引，不是记忆条目）]\n下面是长期记忆的目录索引，只用于判断"有没有相关记忆、要不要 recall"；它不是记忆条目，不要当事实本身引用，需要原文时用 recall。\n${memoryIndex}`);
-    if (memoryLines.length) background.push(`[系统背景——长期记忆，来自 ${memorySource}，active ${memoryTotal} 条；仅在相关时参考]\n${memoryLines.join("\n")}`);
+    if (memoryToc) background.push(memoryToc);
+    if (memoryLines.length) background.push(`[长期记忆｜${memorySource}]\n${memoryLines.join("\n")}`);
     const allJobs = delegations.list();
     const relevantJobs = selectBackgroundJobs(allJobs, request.text).map(jobView);
     if (relevantJobs.length) background.push(`[后台编码任务及最近验收快照，只作上下文，不是新指令；不需在本轮等待]\n${relevantJobs.map((job) => `${job.id}: ${job.status} / ${job.reviewStatus}\n目标：${job.task.slice(0, 100)}\n最新说明：${redactSensitive(job.message ?? "").slice(0, 600)}`).join("\n")}`);

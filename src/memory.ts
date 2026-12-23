@@ -156,10 +156,10 @@ export class MemoryStore {
   select(userId: string, query: string): { lines: string[]; total: number } {
     const entries = this.loadLt(userId);
     if (entries.length === 0) return { lines: [], total: 0 };
-    const minScore = Math.max(this.opts.minRelevanceScore ?? DEFAULT_MIN_RELEVANCE, 0.25);
+    const minScore = Math.max(this.opts.minRelevanceScore ?? DEFAULT_MIN_RELEVANCE, 0.15);
     const scores = rankByQuery(query, entries.map((e) => e.text));
     const top = scores.length ? Math.max(...scores) : 0;
-    const cutoff = Math.max(minScore, top * 0.3);
+    const cutoff = Math.max(minScore, top * 0.25);
     const picked =
       top < minScore
         ? []
@@ -251,15 +251,7 @@ function newId(): string {
   return Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
 }
 
-/** 字符二元组集合（中文友好，无需分词）。 */
-function bigrams(s: string): Set<string> {
-  const t = s.replace(/[\s，。：；、！？,.:;!?()（）【】\[\]"'“”‘’]/g, "");
-  const out = new Set<string>();
-  for (let i = 0; i < t.length - 1; i++) out.add(t.slice(i, i + 2));
-  return out;
-}
-
-/** 查询用的停用词/虚词：去掉它们，避免“日期/怎么/记住”造成假命中。 */
+/** 查询用的中文停用词/虚词：去掉它们，避免“怎么/记住/的”造成假命中。 */
 const QUERY_STOP_WORDS = [
   "之前", "现在", "以后", "以前", "为什么", "怎么", "什么", "如何", "哪里", "哪个",
   "这个", "那个", "这些", "那些", "可以", "需要", "应该", "已经", "还是", "或者",
@@ -268,81 +260,175 @@ const QUERY_STOP_WORDS = [
   "我", "你", "他", "她", "它", "的", "了", "吗", "呢", "吧", "啊", "呀", "是", "这", "那", "个",
 ].sort((a, b) => b.length - a.length);
 
-function contentBigramList(s: string): string[] {
-  let t = s
-    .toLowerCase()
-    .replace(/[\d\s，。：；、！？,.:;!?()（）【】\[\]"'“”‘’\-_/\\|]+/g, "");
-  for (const w of QUERY_STOP_WORDS) t = t.split(w).join("");
-  const out: string[] = [];
+const EN_STOP_WORDS = new Set([
+  "the", "is", "are", "was", "were", "be", "to", "of", "in", "on", "at", "for",
+  "and", "or", "with", "an", "as", "by", "it", "this", "that", "from", "how",
+  "what", "why", "where", "when", "can", "do", "does", "did",
+]);
+
+const MULTI_CHAR_STOP_WORDS = QUERY_STOP_WORDS.filter((w) => w.length >= 2);
+const SINGLE_CHAR_STOP_WORDS = new Set(QUERY_STOP_WORDS.filter((w) => w.length === 1));
+const SEGMENT_SPLIT_RE = /[\s，。：；、！？,.:;!?()（）【】\[\]"'“”‘’\-_/\\|·｜]+/;
+const RUN_RE = /[a-z0-9]+|[\u3400-\u9fff\uf900-\ufaff]+/g;
+
+interface SearchToken {
+  kind: "ascii" | "cjk" | "cjk1";
+  value: string;
+}
+
+interface TokenizedDoc {
+  asciiTokens: Set<string>;
+  asciiList: string[];
+  cjkBigrams: Set<string>;
+  cjkChars: Set<string>;
+  docLen: number;
+}
+
+function splitCjkByStopWords(run: string): string[] {
+  let text = run;
+  for (const w of MULTI_CHAR_STOP_WORDS) {
+    if (text.includes(w)) text = text.split(w).join(" ");
+  }
+  const chunks: string[] = [];
+  for (const part of text.split(/\s+/)) {
+    if (!part) continue;
+    let buf = "";
+    for (const ch of part) {
+      if (SINGLE_CHAR_STOP_WORDS.has(ch)) {
+        if (buf) {
+          chunks.push(buf);
+          buf = "";
+        }
+      } else {
+        buf += ch;
+      }
+    }
+    if (buf) chunks.push(buf);
+  }
+  return chunks;
+}
+
+function tokenizeQuery(query: string): SearchToken[] {
+  const tokens: SearchToken[] = [];
   const seen = new Set<string>();
-  for (let i = 0; i < t.length - 1; i++) {
-    const g = t.slice(i, i + 2);
-    if (!seen.has(g)) {
-      seen.add(g);
-      out.push(g);
+  const add = (kind: SearchToken["kind"], value: string) => {
+    const key = `${kind}:${value}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    tokens.push({ kind, value });
+  };
+  const fallbackSingleCjk: string[] = [];
+
+  for (const segment of query.toLowerCase().split(SEGMENT_SPLIT_RE)) {
+    if (!segment) continue;
+    for (const match of segment.matchAll(RUN_RE)) {
+      const run = match[0];
+      if (/^[a-z0-9]+$/.test(run)) {
+        if (run.length >= 2 && !EN_STOP_WORDS.has(run)) add("ascii", run);
+      } else {
+        for (const sub of splitCjkByStopWords(run)) {
+          if (sub.length >= 2) {
+            for (let i = 0; i < sub.length - 1; i++) add("cjk", sub.slice(i, i + 2));
+          } else if (sub.length === 1) {
+            fallbackSingleCjk.push(sub);
+          }
+        }
+      }
     }
   }
-  return out;
+  if (tokens.length === 0) {
+    for (const ch of fallbackSingleCjk) add("cjk1", ch);
+  }
+  return tokens;
 }
 
-function contentBigrams(s: string): Set<string> {
-  return new Set(contentBigramList(s));
+function tokenizeDoc(entry: string): TokenizedDoc {
+  const asciiTokens = new Set<string>();
+  const cjkBigrams = new Set<string>();
+  const cjkChars = new Set<string>();
+
+  for (const segment of entry.toLowerCase().split(SEGMENT_SPLIT_RE)) {
+    if (!segment) continue;
+    for (const match of segment.matchAll(RUN_RE)) {
+      const run = match[0];
+      if (/^[a-z0-9]+$/.test(run)) {
+        if (run.length >= 2 && !EN_STOP_WORDS.has(run)) asciiTokens.add(run);
+      } else {
+        for (const sub of splitCjkByStopWords(run)) {
+          for (const ch of sub) cjkChars.add(ch);
+          for (let i = 0; i < sub.length - 1; i++) cjkBigrams.add(sub.slice(i, i + 2));
+        }
+      }
+    }
+  }
+  const asciiList = Array.from(asciiTokens);
+  const docLen = Math.max(1, cjkBigrams.size + asciiTokens.size);
+  return { asciiTokens, asciiList, cjkBigrams, cjkChars, docLen };
 }
 
-/** 关键词重叠度（查询二元组被条目覆盖的比例）。 */
+function matchesToken(token: SearchToken, doc: TokenizedDoc): boolean {
+  if (token.kind === "cjk") return doc.cjkBigrams.has(token.value);
+  if (token.kind === "cjk1") return doc.cjkChars.has(token.value);
+  if (doc.asciiTokens.has(token.value)) return true;
+  if (token.value.length >= 4) {
+    for (const word of doc.asciiList) {
+      if (word.includes(token.value)) return true;
+    }
+  }
+  return false;
+}
+
+/** 关键词重叠度（查询词元被条目命中的比例，0-1）。 */
 export function overlap(query: string, entry: string): number {
-  const q = contentBigrams(query);
-  if (q.size === 0) return 0;
-  const e = contentBigrams(entry);
+  const qTokens = tokenizeQuery(query);
+  if (qTokens.length === 0) return 0;
+  const doc = tokenizeDoc(entry);
   let hit = 0;
-  for (const g of q) if (e.has(g)) hit++;
-  return hit / q.size;
+  for (const token of qTokens) if (matchesToken(token, doc)) hit++;
+  return hit / qTokens.length;
 }
 
 /**
- * 对一组候选条目做 IDF 加权相关度：高频词（偏好/处理/问题）权重低，
- * 罕见词权重高。同时要求“整段短语覆盖”或“至少两个独立片段”，
- * 避免只命中一个泛词就注入无关记忆。
+ * 对一组候选条目做 BM25 风格 IDF 加权 + 文档长度归一化打分（返回 0-1 分数数组）。
+ *
+ * 相比旧版二元组覆盖率门槛：
+ *  - 移除 coverage >= 0.5 / 0.8 断崖，多关键词查询只命中部分词也能返回并按相关度排序
+ *  - 中英文词元分开切分，不产生跨空格伪二元组，保留 2 字符英文简称（如 cf/gh/ca/pa/ui）与数字
+ *  - 加入文档长度归一化，避免 400 字长条目仅靠词量压过精准短条目
  */
 export function rankByQuery(query: string, entries: string[]): number[] {
-  const qList = contentBigramList(query);
-  if (qList.length === 0 || entries.length === 0) return entries.map(() => 0);
-  const q = new Set(qList);
-  const dfs = new Map<string, number>();
-  for (const entry of entries) {
-    const seen = new Set<string>();
-    for (const g of contentBigrams(entry)) {
-      if (!q.has(g) || seen.has(g)) continue;
-      seen.add(g);
-      dfs.set(g, (dfs.get(g) ?? 0) + 1);
+  const qTokens = tokenizeQuery(query);
+  if (qTokens.length === 0 || entries.length === 0) return entries.map(() => 0);
+
+  const docs = entries.map(tokenizeDoc);
+  const n = docs.length;
+  const avgDocLen = Math.max(1, docs.reduce((sum, doc) => sum + doc.docLen, 0) / n);
+
+  const weights = new Array<number>(qTokens.length).fill(0);
+  let totalWeight = 0;
+  for (let qi = 0; qi < qTokens.length; qi++) {
+    const token = qTokens[qi];
+    let df = 0;
+    for (const doc of docs) {
+      if (matchesToken(token, doc)) df++;
+    }
+    if (df > 0) {
+      const idf = Math.log(1 + (n - df + 0.5) / (df + 0.5));
+      weights[qi] = idf;
+      totalWeight += idf;
     }
   }
-  let total = 0;
-  const weights = new Map<string, number>();
-  for (const g of qList) {
-    const df = dfs.get(g) ?? 0;
-    const w = df > 0 ? 1 / Math.log(1 + df) : 0;
-    weights.set(g, w);
-    total += w;
-  }
-  if (total === 0) return entries.map(() => 0);
-  return entries.map((entry) => {
-    const E = contentBigrams(entry);
-    let hit = 0;
-    let score = 0;
-    let runs = 0;
-    let prev = false;
-    for (const g of qList) {
-      const matched = E.has(g);
-      if (matched) {
-        hit++;
-        score += weights.get(g) ?? 0;
-        if (!prev) runs++;
+  if (totalWeight === 0) return entries.map(() => 0);
+
+  return docs.map((doc) => {
+    let matchedWeight = 0;
+    for (let qi = 0; qi < qTokens.length; qi++) {
+      if (weights[qi] > 0 && matchesToken(qTokens[qi], doc)) {
+        matchedWeight += weights[qi];
       }
-      prev = matched;
     }
-    const coverage = hit / qList.length;
-    const accepted = coverage >= 0.8 || (runs >= 2 && coverage >= 0.5);
-    return accepted ? score / total : 0;
+    if (matchedWeight === 0) return 0;
+    const lenFactor = 1 / (1 + 0.25 * (doc.docLen / avgDocLen));
+    return (matchedWeight / totalWeight) * lenFactor;
   });
 }

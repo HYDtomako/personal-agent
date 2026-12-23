@@ -1,42 +1,34 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { Agent as HttpAgent, request as httpRequest } from "node:http";
 import { Agent as HttpsAgent, request as httpsRequest } from "node:https";
-import { rankByQuery } from "./memory.ts";
 
 /**
- * Notion Memory 数据库读取层。
+ * Notion Memory 数据库读取与「书本目录（Book TOC）」生成层。
  *
  * 2026-10-22 起 Notion 是唯一 active 记忆源；本地长期库只读归档。
- * 这里只负责"取 active 条目、按相关性挑选、拼成注入文本"，写入由
- * workspace/.pi/extensions/memory-tools.ts 直接调 Notion API 完成。
+ * 写入由 workspace/.pi/extensions/memory-tools.ts 直接调 Notion API 完成。
  *
- * 另外读一个独立的「记忆目录」索引表（data source，不是记忆条目）：它的行单独注入，
- * 不参与相关度打分，也不算进条数/字数预算。
+ * 注入方式（Book TOC）：
+ *  - 不再维护第二张 Notion「记忆目录」表，也不再按二元组覆盖率硬截断 800 字。
+ *  - 直接基于 active Memory 条目生成一份紧凑目录：
+ *    - `taste`：直接单行展开为行为偏好规则，靠模型语义始终生效
+ *    - `context` / `project` / `memory`：单行目录（类型 + 标题/摘要 + 可选短关键词 + #ID），需要细节时由模型调 recall
+ *  - 旧 `profile` 类型已退役：读取时宽容保留类型名以便跳过，不再注入目录。
  */
 
-export type MemoryKind = "memory" | "taste" | "profile" | "project" | "context";
-
-/**
- * 「记忆目录」索引表的 data source id：索引不是记忆条目。
- * 数据库 413b4619-9bae-8042-8fa5-d8517ce54fce / data source 413b4619-9bae-80ee-bde0-000bb0ba7fb0。
- */
-export const DEFAULT_INDEX_DATA_SOURCE_ID = "413b4619-9bae-80ee-bde0-000bb0ba7fb0";
-
-/**
- * 索引表属性名（精确匹配 Notion 上的列名，区分大小写）。
- * 标题列：新表叫「名称」，旧内联表叫「清单」，按顺序取第一个有值的（向后兼容）。
- */
-const INDEX_TITLE_PROPS = ["名称", "清单"] as const;
-const INDEX_GROUP_PROP = "分组";
-const INDEX_CONTENT_PROP = "内容";
-const INDEX_KEYWORDS_PROP = "关键词";
+export const MEMORY_KINDS = ["memory", "taste", "project", "context"] as const;
+export type MemoryKind = (typeof MEMORY_KINDS)[number];
+/** Notion 里可能残留旧的 `profile` 行：读取时宽容识别但不进入活跃目录。 */
+export type StoredMemoryKind = MemoryKind | "profile";
 
 export interface NotionMemoryEntry {
   pageId: string;
   id: string;
+  /** Notion `名称` 标题列（若与正文重复或为空可省略） */
+  title?: string;
   text: string;
-  kind: MemoryKind;
+  kind: StoredMemoryKind;
   status: string;
   source: string;
   scope: string;
@@ -54,18 +46,33 @@ export interface NotionMemoryOptions {
   connectTimeoutMs?: number;
   /** API 根地址（默认 https://api.notion.com；仅自测与代理场景用） */
   baseUrl?: string;
-  /** 「记忆目录」索引表的 data source id（默认 DEFAULT_INDEX_DATA_SOURCE_ID） */
-  indexDataSourceId?: string;
-  /** 索引文本内存缓存有效期（毫秒，默认 300000 = 5 分钟） */
-  indexTtlMs?: number;
-  /** memory-tools 写完记忆后 touch 的标记文件；mtime 变化就丢掉索引缓存 */
-  indexDirtyFile?: string;
-  /**
-   * 「记忆目录」磁盘快照文件；不填则取 indexDirtyFile 同目录的
-   * notion-memory-index.snapshot.json（两者都在 data/ 下）。两者都没有则不落盘。
-   */
-  indexSnapshotFile?: string;
   log?: (message: string) => void;
+}
+
+export interface BuildMemoryTocOptions {
+  /** 目录头来源标注，例如「Notion 权威（10:00 拉取）」 */
+  sourceLabel?: string;
+  /** 目录总字符预算（默认 6000，避免旧 800 字上限把目录砍光同时保持提示词精简） */
+  maxChars?: number;
+  /** 单条 taste 规则展开上限（默认 120 字，超长截断并保留 #ID 供 recall 取全文） */
+  maxTasteLineChars?: number;
+  /** 单条索引标题/摘要上限（默认 38 字） */
+  maxSummaryChars?: number;
+}
+
+export interface MemoryTocResult {
+  /** 可直接注入提示词的 `[记忆目录]` 文本；无有效条目时为空串 */
+  text: string;
+  /** 参与目录构建的活跃条目总数（不含 archived 与退役的 profile） */
+  total: number;
+  /** 实际放进目录文本的条目数 */
+  included: number;
+  /** 因字符预算未展开的条目数 */
+  omitted: number;
+  /** 跳过渲染的旧 `profile` 条目数 */
+  skippedProfile: number;
+  /** 各活跃类型的条目数 */
+  counts: Record<MemoryKind, number>;
 }
 
 interface NotionPage {
@@ -81,12 +88,21 @@ const DEFAULT_CONNECT_TIMEOUT_MS = 3000;
 const MAX_ATTEMPTS = 3;
 /** 网络层异常（不是 429）的指数退避：300ms / 800ms */
 const RETRY_DELAYS_MS = [300, 800];
-/** 记忆目录（索引表）文本的内存缓存：5 分钟 */
-const DEFAULT_INDEX_TTL_MS = 300_000;
-/** 索引表读取失败后的冷却时间：失败也不每轮去打 Notion */
-const INDEX_FAILURE_TTL_MS = 60_000;
-/** 记忆目录磁盘快照的默认文件名：与条目快照 notion-memory-cache.json 同级，名字明显区分 */
-const INDEX_SNAPSHOT_FILENAME = "notion-memory-index.snapshot.json";
+
+const DEFAULT_TOC_MAX_CHARS = 6000;
+const DEFAULT_TASTE_LINE_CHARS = 120;
+const DEFAULT_SUMMARY_CHARS = 38;
+const MAX_TOC_KEYWORDS = 3;
+const MAX_TOC_KEYWORDS_CHARS = 24;
+const UUID_RE = /^[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}$/i;
+const ACTIVE_KIND_SET = new Set<string>(MEMORY_KINDS);
+
+const TOC_SECTIONS: ReadonlyArray<{ kind: MemoryKind; heading: string }> = [
+  { kind: "taste", heading: "## 偏好（直接遵守）" },
+  { kind: "context", heading: "## 短期上下文（context）" },
+  { kind: "project", heading: "## 项目（project）" },
+  { kind: "memory", heading: "## 事实与配置（memory）" },
+];
 
 /** 可重试的网络层错误码（连接被重置、建连失败、DNS 抖动等） */
 const RETRYABLE_NETWORK_CODES = new Set([
@@ -116,7 +132,6 @@ function isRetryableNetworkError(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
   const code = (error as NodeJS.ErrnoException).code ?? "";
   if (RETRYABLE_NETWORK_CODES.has(code)) return true;
-  // AbortError/TimeoutError（本文件的超时与取消）、TypeError（fetch failed 一类）
   if (error.name === "AbortError" || error.name === "TimeoutError" || error instanceof TypeError) return true;
   return /fetch failed|socket hang up|connect timeout|network/i.test(error.message);
 }
@@ -137,25 +152,14 @@ function textProp(value: unknown): string {
   return plain(v.title) || plain(v.rich_text);
 }
 
-/**
- * 索引表一行 → `[分组] 标题 · 内容 · 关键词 · #短id`。
- * 缺字段或类型不符就当空串（该字段跳过，不留多余分隔符）；整行没有可读文本则整行跳过。
- * 短 id 供 recall 按 id 精确取回：拿不到 page id 就不加后缀，绝不抛错。
- */
-function indexRowLine(row: unknown): string {
-  if (!row || typeof row !== "object") return "";
-  const props = (row as { properties?: unknown }).properties;
-  if (!props || typeof props !== "object") return "";
-  const map = props as Record<string, unknown>;
-  const title = titleProp(map);
-  const group = selectProp(map[INDEX_GROUP_PROP]).trim();
-  const content = textProp(map[INDEX_CONTENT_PROP]).trim();
-  const keywords = textProp(map[INDEX_KEYWORDS_PROP]).trim();
-  const body = [title, content, keywords].filter(Boolean).join(" · ");
-  if (!body) return "";
-  const line = group ? `[${group}] ${body}` : body;
-  const short = shortPageId((row as { id?: unknown }).id);
-  return short ? `${line} · #${short}` : line;
+function selectProp(value: unknown): string {
+  const v = value as { select?: { name?: string } } | undefined;
+  return v?.select?.name ?? "";
+}
+
+function dateProp(value: unknown): string | undefined {
+  const v = value as { date?: { start?: string } } | undefined;
+  return v?.date?.start;
 }
 
 /**
@@ -168,33 +172,248 @@ export function shortPageId(pageId: unknown): string {
   return hex.length >= 6 ? hex.slice(-6) : "";
 }
 
-/** 标题列取值：「名称」优先，取不到回退旧表的「清单」。 */
-function titleProp(map: Record<string, unknown>): string {
-  for (const name of INDEX_TITLE_PROPS) {
-    const text = textProp(map[name]).trim();
-    if (text) return text;
+/**
+ * 目录行末尾展示的条目 ID：
+ *  - 优先使用紧凑的 `entry.id`（例如 12 位 base36 `mxzgl3g6f8ji`，零碰撞且可直接传给 recall / merge_with / forget）
+ *  - 若 `entry.id` 为空或本身是 UUID（旧页未填 ID 列），回退到 `shortPageId(pageId)` 末 6 位
+ */
+export function shortEntryId(entry: Pick<NotionMemoryEntry, "id" | "pageId">): string {
+  const id = typeof entry.id === "string" ? entry.id.trim() : "";
+  if (id && id.length <= 16 && !UUID_RE.test(id)) return id;
+  const pageShort = shortPageId(entry.pageId);
+  if (pageShort) return pageShort;
+  return shortPageId(id) || id.slice(0, 12);
+}
+
+/**
+ * 按 ID / 短 ID 前缀 / 页面 ID 匹配记忆条目（返回全部命中项，按精确度优先）：
+ *  1. 精确匹配 `entry.id`（忽略前后空白、前导 `#` 与大小写）
+ *  2. 前缀匹配 `entry.id`（去 `#` 后至少 4 字符，例如 `#mv511m` 或 `mv511m`）
+ *  3. 精确或后缀匹配 `entry.pageId`（去连字符后至少 6 字符）
+ */
+export function findEntriesById<T extends Pick<NotionMemoryEntry, "id" | "pageId">>(entries: T[], rawId: string): T[] {
+  const norm = rawId.trim().replace(/^#/, "").trim().toLowerCase();
+  if (!norm) return [];
+  const compact = norm.replace(/[\s-]+/g, "");
+
+  const exact = entries.filter((entry) => {
+    const eid = String(entry.id ?? "").trim().toLowerCase();
+    return eid === norm || (compact.length > 0 && eid.replace(/[\s-]+/g, "") === compact);
+  });
+  if (exact.length > 0) return exact;
+
+  if (norm.length >= 4) {
+    const prefix = entries.filter((entry) => String(entry.id ?? "").trim().toLowerCase().startsWith(norm));
+    if (prefix.length > 0) return prefix;
   }
-  return "";
+
+  if (compact.length >= 6) {
+    return entries.filter((entry) => {
+      const hex = String(entry.pageId ?? "").replace(/-/g, "").trim().toLowerCase();
+      return hex.length >= 6 && (hex === compact || hex.endsWith(compact));
+    });
+  }
+
+  return [];
 }
 
-function selectProp(value: unknown): string {
-  const v = value as { select?: { name?: string } } | undefined;
-  return v?.select?.name ?? "";
+/** 按 ID / 短 ID 查第一条匹配项（精确优先）。 */
+export function findEntryById<T extends Pick<NotionMemoryEntry, "id" | "pageId">>(entries: T[], rawId: string): T | undefined {
+  return findEntriesById(entries, rawId)[0];
 }
 
-function dateProp(value: unknown): string | undefined {
-  const v = value as { date?: { start?: string } } | undefined;
-  return v?.date?.start;
+function cleanInline(value: string): string {
+  return value.replace(/\s+/g, " ").trim();
+}
+
+function truncateClean(value: string, maxLen: number): string {
+  if (value.length <= maxLen) return value;
+  if (maxLen <= 1) return "…";
+  const slice = value.slice(0, maxLen - 1);
+  const floor = Math.floor((maxLen - 1) * 0.6);
+  for (let i = slice.length - 1; i >= floor; i--) {
+    if ("。；;！？，, ".includes(slice[i])) {
+      const trimmed = slice.slice(0, i).replace(/[，,；;、\s]+$/, "");
+      if (trimmed.length >= floor) return `${trimmed}…`;
+    }
+  }
+  return `${slice.replace(/[，,；;、\s]+$/, "")}…`;
+}
+
+function entrySummary(entry: NotionMemoryEntry, maxLen: number): string {
+  const rawTitle = cleanInline(entry.title ?? "");
+  if (rawTitle && rawTitle !== entry.id && rawTitle !== entry.pageId) {
+    return truncateClean(rawTitle, maxLen);
+  }
+  return truncateClean(cleanInline(entry.text), maxLen);
+}
+
+function compactKeywords(entry: NotionMemoryEntry, summary: string): string {
+  const raw = entry.keywords ?? "";
+  if (!raw.trim()) return "";
+  const lowerSummary = summary.toLowerCase();
+  const seen = new Set<string>();
+  const picked: string[] = [];
+  let used = 0;
+  for (const part of raw.split(/[,，、｜|]+/)) {
+    const word = cleanInline(part);
+    if (!word) continue;
+    const lower = word.toLowerCase();
+    if (seen.has(lower) || lowerSummary.includes(lower)) continue;
+    const added = picked.length === 0 ? word.length : word.length + 1;
+    if (picked.length >= MAX_TOC_KEYWORDS || used + added > MAX_TOC_KEYWORDS_CHARS) continue;
+    seen.add(lower);
+    picked.push(word);
+    used += added;
+  }
+  return picked.join("/");
+}
+
+function formatTasteLine(entry: NotionMemoryEntry, maxTasteChars: number): string {
+  const rule = truncateClean(cleanInline(entry.text), maxTasteChars);
+  const id = shortEntryId(entry);
+  return id ? `- ${rule} #${id}` : `- ${rule}`;
+}
+
+function formatIndexLine(entry: NotionMemoryEntry, maxSummaryChars: number, includeKeywords: boolean): string {
+  const summary = entrySummary(entry, maxSummaryChars);
+  const kw = includeKeywords ? compactKeywords(entry, summary) : "";
+  const id = shortEntryId(entry);
+  return `- [${entry.kind}] ${summary}${kw ? ` · ${kw}` : ""}${id ? ` #${id}` : ""}`;
+}
+
+function normalizeActiveKind(kind: unknown): MemoryKind | "profile" {
+  if (kind === "profile") return "profile";
+  if (typeof kind === "string" && ACTIVE_KIND_SET.has(kind)) return kind as MemoryKind;
+  return "memory";
+}
+
+/**
+ * 基于 active Memory 条目自动生成「书本目录（Book TOC）」：
+ *  - `taste`：直接展开为单行规则，靠 LLM 语义始终生效
+ *  - `context` / `project` / `memory`：紧凑单行索引（标题/摘要 + 可选短关键词 + #ID），需细节时调 recall
+ *  - 旧 `profile` 行与 `archived` 行自动跳过，绝不抛错
+ */
+export function buildMemoryToc(entries: NotionMemoryEntry[], opts: BuildMemoryTocOptions = {}): MemoryTocResult {
+  const maxChars = Math.max(200, opts.maxChars ?? DEFAULT_TOC_MAX_CHARS);
+  const baseTasteChars = Math.max(30, opts.maxTasteLineChars ?? DEFAULT_TASTE_LINE_CHARS);
+  const baseSummaryChars = Math.max(16, opts.maxSummaryChars ?? DEFAULT_SUMMARY_CHARS);
+
+  const buckets: Record<MemoryKind, NotionMemoryEntry[]> = {
+    taste: [],
+    context: [],
+    project: [],
+    memory: [],
+  };
+  let skippedProfile = 0;
+  for (const entry of entries) {
+    if (!entry || entry.status === "archived") continue;
+    if (!cleanInline(entry.text) && !cleanInline(entry.title ?? "")) continue;
+    const kind = normalizeActiveKind(entry.kind);
+    if (kind === "profile") {
+      skippedProfile++;
+      continue;
+    }
+    buckets[kind].push({ ...entry, kind });
+  }
+
+  const counts: Record<MemoryKind, number> = {
+    taste: buckets.taste.length,
+    context: buckets.context.length,
+    project: buckets.project.length,
+    memory: buckets.memory.length,
+  };
+  const total = counts.taste + counts.context + counts.project + counts.memory;
+  if (total === 0) {
+    return { text: "", total: 0, included: 0, omitted: 0, skippedProfile, counts };
+  }
+
+  const headerTitle = opts.sourceLabel ? `[记忆目录｜${opts.sourceLabel}]` : "[记忆目录]";
+  const header = `${headerTitle}\n以下偏好直接遵守；项目/事实/短期上下文仅列目录，需细节时调 recall（传 #ID 或关键词）。`;
+
+  const renderAll = (tasteChars: number, summaryChars: number, includeKeywords: boolean): string => {
+    const sections: string[] = [header];
+    for (const { kind, heading } of TOC_SECTIONS) {
+      const list = buckets[kind];
+      if (list.length === 0) continue;
+      const lines = list.map((entry) =>
+        kind === "taste"
+          ? formatTasteLine(entry, tasteChars)
+          : formatIndexLine(entry, summaryChars, includeKeywords),
+      );
+      sections.push(`${heading}\n${lines.join("\n")}`);
+    }
+    return sections.join("\n\n");
+  };
+
+  // 第 1 档：完整渲染（展开 taste + 带短关键词的索引行）
+  const full = renderAll(baseTasteChars, baseSummaryChars, true);
+  if (full.length <= maxChars) {
+    return { text: full, total, included: total, omitted: 0, skippedProfile, counts };
+  }
+
+  // 第 2 档：先收紧行宽并省去可选关键词，优先保留全部条目在场
+  const tightTaste = Math.min(baseTasteChars, 80);
+  const tightSummary = Math.min(baseSummaryChars, 28);
+  const compact = renderAll(tightTaste, tightSummary, false);
+  if (compact.length <= maxChars) {
+    return { text: compact, total, included: total, omitted: 0, skippedProfile, counts };
+  }
+
+  // 第 3 档：按优先级（taste → context → project → memory）逐条填入，并在预算内留出省略提示
+  const footerFor = (omittedCount: number) => `\n\n（另有 ${omittedCount} 条未展开，可用 recall 按关键词或类型检索）`;
+  const reserve = footerFor(total).length;
+  const effectiveLimit = Math.max(header.length, maxChars - reserve);
+  const outSections: string[] = [header];
+  let used = header.length;
+  let included = 0;
+
+  for (const { kind, heading } of TOC_SECTIONS) {
+    const list = buckets[kind];
+    if (list.length === 0) continue;
+    const sectionLines: string[] = [];
+    const headingOverhead = 2 + heading.length; // "\n\n" + heading
+    let sectionUsed = 0;
+
+    for (const entry of list) {
+      const line =
+        kind === "taste"
+          ? formatTasteLine(entry, tightTaste)
+          : formatIndexLine(entry, tightSummary, false);
+      const added = (sectionLines.length === 0 ? headingOverhead : 0) + 1 + line.length;
+      if (used + sectionUsed + added > effectiveLimit) break;
+      sectionLines.push(line);
+      sectionUsed += added;
+      included++;
+    }
+
+    if (sectionLines.length > 0) {
+      outSections.push(`${heading}\n${sectionLines.join("\n")}`);
+      used += sectionUsed;
+    }
+  }
+
+  const omitted = total - included;
+  let text = outSections.join("\n\n");
+  if (omitted > 0) {
+    const footer = footerFor(omitted);
+    if (text.length + footer.length <= maxChars) text += footer;
+  }
+  return { text, total, included, omitted, skippedProfile, counts };
 }
 
 function toEntry(page: NotionPage): NotionMemoryEntry | undefined {
   const props = page.properties ?? {};
-  const text = textProp(props["内容"]) || textProp(props["名称"]);
+  const title = textProp(props["名称"]).trim();
+  const content = textProp(props["内容"]).trim();
+  const text = content || title;
   if (!text) return undefined;
-  const kind = (selectProp(props["类型"]) || "memory") as MemoryKind;
+  const rawKind = selectProp(props["类型"]) || "memory";
+  const kind: StoredMemoryKind = normalizeActiveKind(rawKind);
   return {
     pageId: page.id,
-    id: textProp(props["ID"]) || page.id,
+    id: textProp(props["ID"]).trim() || page.id,
+    ...(title ? { title } : {}),
     text,
     kind,
     status: selectProp(props["状态"]) || "active",
@@ -212,16 +431,8 @@ export class NotionMemory {
   private readonly timeoutMs: number;
   private readonly connectTimeoutMs: number;
   private readonly baseUrl: string;
-  private readonly indexDataSourceId: string;
-  private readonly indexTtlMs: number;
-  private readonly indexDirtyFile?: string;
-  private readonly indexSnapshotFile?: string;
   private readonly log?: (message: string) => void;
   private agents?: { http: HttpAgent; https: HttpsAgent };
-  /** fetchedAt 是「这次缓存建立的时间」：成功用 indexTtlMs、失败用 INDEX_FAILURE_TTL_MS 做冷却 */
-  private indexCache?: { text: string; fetchedAt: number; ok: boolean };
-  private indexInflight?: Promise<string>;
-  private indexDirtyAppliedAt = 0;
 
   constructor(opts: NotionMemoryOptions) {
     this.token = opts.token;
@@ -229,12 +440,6 @@ export class NotionMemory {
     this.timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.connectTimeoutMs = opts.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
     this.baseUrl = (opts.baseUrl ?? API_BASE).replace(/\/+$/, "");
-    this.indexDataSourceId = opts.indexDataSourceId ?? DEFAULT_INDEX_DATA_SOURCE_ID;
-    this.indexTtlMs = opts.indexTtlMs ?? DEFAULT_INDEX_TTL_MS;
-    this.indexDirtyFile = opts.indexDirtyFile;
-    this.indexSnapshotFile =
-      opts.indexSnapshotFile ??
-      (this.indexDirtyFile ? path.join(path.dirname(this.indexDirtyFile), INDEX_SNAPSHOT_FILENAME) : undefined);
     this.log = opts.log;
   }
 
@@ -335,20 +540,20 @@ export class NotionMemory {
    *  - 网络层异常（连接重置、建连/握手超时、fetch failed 一类）：300ms / 800ms，共 3 次尝试
    * 其它 HTTP 错误（400/401/404/5xx）不重试，直接抛给上层降级。
    */
-  private async call<T>(method: string, path: string, body?: unknown): Promise<T> {
+  private async call<T>(method: string, pathname: string, body?: unknown): Promise<T> {
     let lastError: Error | undefined;
     for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
       try {
-        const { status, json } = await this.send(method, path, body);
+        const { status, json } = await this.send(method, pathname, body);
         if (status === 429 && attempt < MAX_ATTEMPTS - 1) {
           const delay = 800 * (attempt + 1);
-          this.log?.(`[notion] ${method} ${path} → 429 限流，${delay}ms 后重试（${attempt + 1}/${MAX_ATTEMPTS}）`);
+          this.log?.(`[notion] ${method} ${pathname} → 429 限流，${delay}ms 后重试（${attempt + 1}/${MAX_ATTEMPTS}）`);
           await sleep(delay);
           continue;
         }
         if (status < 200 || status >= 300) {
           const message = (json as { message?: string } | undefined)?.message ?? "";
-          const error = new Error(`${method} ${path} → ${status} ${message}`.trim()) as Error & { status?: number };
+          const error = new Error(`${method} ${pathname} → ${status} ${message}`.trim()) as Error & { status?: number };
           error.status = status;
           throw error;
         }
@@ -360,14 +565,14 @@ export class NotionMemory {
         if (status !== undefined) throw normalized; // HTTP 错误不重试
         if (!isRetryableNetworkError(normalized) || attempt >= MAX_ATTEMPTS - 1) throw normalized;
         const delay = RETRY_DELAYS_MS[attempt] ?? 800;
-        this.log?.(`[notion] ${method} ${path} 网络错误（${describeError(normalized)}），${delay}ms 后重试（${attempt + 1}/${MAX_ATTEMPTS}）`);
+        this.log?.(`[notion] ${method} ${pathname} 网络错误（${describeError(normalized)}），${delay}ms 后重试（${attempt + 1}/${MAX_ATTEMPTS}）`);
         await sleep(delay);
       }
     }
-    throw lastError ?? new Error(`${method} ${path} 重试耗尽`);
+    throw lastError ?? new Error(`${method} ${pathname} 重试耗尽`);
   }
 
-  /** 全部 active 条目（含 legacy 无状态页；archived 排除）。 */
+  /** 全部 active 条目（含 legacy 无状态页；archived 排除；legacy profile 保留由上层跳过）。 */
   async listActive(): Promise<NotionMemoryEntry[]> {
     const out: NotionMemoryEntry[] = [];
     let cursor: string | undefined;
@@ -386,185 +591,16 @@ export class NotionMemory {
     return out;
   }
 
-  /**
-   * 「记忆目录」索引表文本（每行一条目录项 `[分组] 标题 · 内容 · 关键词 · #短id`，行间换行）。
-   *
-   * 这是索引段，不是记忆条目：不进相关度打分、不占条数/字数预算。
-   * 读取顺序与条目一致：network（本轮现拉）→ 内存缓存（TTL 内）→ 磁盘快照（拉取失败且无可用缓存）。
-   * 失败降级为快照文本（没有快照才空字符串）并留一条 warn，绝不抛错、不中断对话。
-   */
-  async indexText(): Promise<string> {
-    if (this.indexDirtyMarkerSeen()) this.indexCache = undefined;
-    const cached = this.indexCache;
-    if (cached) {
-      const ttl = cached.ok ? this.indexTtlMs : INDEX_FAILURE_TTL_MS;
-      if (Date.now() - cached.fetchedAt < ttl) return cached.text;
-    }
-    if (!this.indexInflight) {
-      const load = this.fetchIndexText();
-      this.indexInflight = load;
-      const clear = () => {
-        if (this.indexInflight === load) this.indexInflight = undefined;
-      };
-      load.then(clear, clear);
-    }
-    return await this.indexInflight;
-  }
-
-  /** 丢掉索引缓存：下一次 indexText() 重新拉取（写入路径用它保持目录同步）。 */
-  invalidateIndex(): void {
-    this.indexCache = undefined;
-  }
-
-  /** 标记文件的 mtime 比上次处理更新 → 说明别的进程刚写过记忆。 */
-  private indexDirtyMarkerSeen(): boolean {
-    const file = this.indexDirtyFile;
-    if (!file) return false;
-    try {
-      const mtime = statSync(file).mtimeMs;
-      if (mtime <= this.indexDirtyAppliedAt) return false;
-      this.indexDirtyAppliedAt = mtime;
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
-  private async fetchIndexText(): Promise<string> {
-    const started = Date.now();
-    try {
-      const text = (await this.fetchIndexTableText(this.indexDataSourceId)).trim();
-      const fetchedAt = Date.now();
-      this.indexCache = { text, fetchedAt, ok: true };
-      this.writeIndexSnapshot(text, fetchedAt);
-      this.log?.(`[memory] 记忆目录已刷新（${text.length} 字，耗时 ${fetchedAt - started}ms）`);
-      return text;
-    } catch (error) {
-      const detail = `${describeError(error)}；耗时 ${Date.now() - started}ms`;
-      const snapshot = this.readIndexSnapshot();
-      if (snapshot) {
-        this.indexCache = { text: snapshot.text, fetchedAt: Date.now(), ok: false };
-        this.log?.(
-          `[memory] 记忆目录来自磁盘快照（${clockOf(snapshot.fetchedAt)} 拉取，已过 ${formatAge(snapshot.fetchedAt)}）：` +
-            `本轮拉取失败（${detail}）`,
-        );
-        return snapshot.text;
-      }
-      this.indexCache = { text: "", fetchedAt: Date.now(), ok: false };
-      this.log?.(`[memory] 记忆目录读取失败（${detail}），没有可用磁盘快照，本轮不注入目录`);
-      return "";
-    }
-  }
-
-  /**
-   * 记忆目录文本落盘（先 .tmp 再 rename，进程被杀也不会留下半个 JSON）。
-   * 本轮拿到空串时不覆盖已有快照：一次空返回不该把目录清空。
-   */
-  private writeIndexSnapshot(text: string, fetchedAt: number): void {
-    const file = this.indexSnapshotFile;
-    if (!file) return;
-    if (!text) {
-      if (existsSync(file)) this.log?.(`[memory] 记忆目录本轮为空串，保留原有磁盘快照（不覆盖）：${file}`);
-      return;
-    }
-    try {
-      mkdirSync(path.dirname(file), { recursive: true });
-      const tmp = `${file}.tmp`;
-      writeFileSync(tmp, JSON.stringify({ fetchedAt, text }, null, 2) + "\n", "utf8");
-      renameSync(tmp, file);
-    } catch (error) {
-      this.log?.(`[memory] 记忆目录快照写入失败（${describeError(error)}）：${file}`);
-    }
-  }
-
-  /** 读记忆目录快照：文件不存在 / JSON 损坏 / 字段类型不符 都按「不存在」处理，绝不抛错。 */
-  private readIndexSnapshot(): { fetchedAt: number; text: string } | undefined {
-    const file = this.indexSnapshotFile;
-    if (!file || !existsSync(file)) return undefined;
-    try {
-      const raw = JSON.parse(readFileSync(file, "utf8")) as { fetchedAt?: unknown; text?: unknown };
-      if (
-        typeof raw?.fetchedAt !== "number" ||
-        !Number.isFinite(raw.fetchedAt) ||
-        typeof raw.text !== "string" ||
-        !raw.text.trim()
-      ) {
-        this.log?.(`[memory] 记忆目录快照格式异常（${file}），按不存在处理`);
-        return undefined;
-      }
-      return { fetchedAt: raw.fetchedAt, text: raw.text };
-    } catch (error) {
-      this.log?.(`[memory] 记忆目录快照读取失败（${describeError(error)}；${file}），按不存在处理`);
-      return undefined;
-    }
-  }
-
-  /** query 索引表（data source），按返回顺序把每行拼成一行文本，行间换行。 */
-  private async fetchIndexTableText(dataSourceId: string): Promise<string> {
-    const lines: string[] = [];
-    let cursor: string | undefined;
-    do {
-      const page = await this.call<{ results?: unknown[]; has_more?: boolean; next_cursor?: string }>(
-        "POST",
-        `/data_sources/${dataSourceId}/query`,
-        { page_size: PAGE_SIZE, ...(cursor ? { start_cursor: cursor } : {}) },
-      );
-      for (const row of page.results ?? []) {
-        const line = indexRowLine(row);
-        if (line) lines.push(line);
-      }
-      cursor = page.has_more ? page.next_cursor : undefined;
-    } while (cursor);
-    return lines.join("\n");
-  }
-
-  /**
-   * 选本次注入：profile 始终在场，其余按与当前问题二元组覆盖度排序。
-   * 总字数封顶 maxInjectChars，装不下的按分数从低往高砍。
-   *
-   * indexText（记忆目录）原样作为独立字段 index 返回：不参与打分，
-   * 也不计入 maxChars 与「最多 6 条」的预算。
-   */
-  select(
-    entries: NotionMemoryEntry[],
-    query: string,
-    opts: { maxInjectChars?: number; minRelevanceScore?: number; indexText?: string } = {},
-  ): { lines: string[]; total: number; picked: NotionMemoryEntry[]; index: string } {
-    const maxChars = opts.maxInjectChars ?? 800;
-    const minScore = Math.max(opts.minRelevanceScore ?? 0.25, 0.25);
-
-    const profiles = entries.filter((e) => e.kind === "profile");
-    const nonProfiles = entries.filter((e) => e.kind !== "profile");
-    const scores = rankByQuery(query, nonProfiles.map((e) => `${e.text} ${e.keywords ?? ""}`));
-    const candidates = nonProfiles
-      .map((e, i) => ({ e, score: scores[i] ?? 0 }))
-      .filter((x) => x.score >= minScore)
-      .sort((a, b) => b.score - a.score);
-    const topScore = candidates[0]?.score ?? 0;
-    const scored =
-      topScore < minScore
-        ? []
-        : candidates.filter((x) => x.score >= Math.max(minScore, topScore * 0.3)).slice(0, 6).map((x) => x.e);
-
-    const picked: NotionMemoryEntry[] = [];
-    const lines: string[] = [];
-    let used = 0;
-    for (const entry of [...profiles, ...scored]) {
-      const line = `- [${entry.kind}] ${entry.text}`;
-      if (used + line.length > maxChars) continue;
-      lines.push(line);
-      picked.push(entry);
-      used += line.length;
-    }
-    return { lines, total: entries.length, picked, index: (opts.indexText ?? "").trim() };
+  /** 按当前 active 条目构建书本式 `[记忆目录]`。 */
+  buildToc(entries: NotionMemoryEntry[], opts?: BuildMemoryTocOptions): MemoryTocResult {
+    return buildMemoryToc(entries, opts);
   }
 }
 
 /**
  * 长期记忆的读取缓存：内存（TTL）→ 磁盘快照 → 上层本地冻结归档。
  *
- * 为什么需要它：每轮对话都同步拉全量 data_sources/query，Notion 一抖动整轮就等
- * 8 秒然后降级到 2026-10-22 的冻结归档，用户在界面上什么都看不到。现在的约定：
+ * 约定：
  *  - TTL 内零请求；TTL 到点先刷新，刷新失败继续用旧数据（只标 stale，绝不清空）
  *  - 每次成功拉取都原子写 data/notion-memory-cache.json（不按时间过期，只被下次覆盖）
  *  - 进程重启后先用快照兜底，再按 TTL 正常刷新
@@ -692,8 +728,6 @@ export class NotionMemoryCache {
         const snapshot: NotionMemorySnapshot = { fetchedAt: this.now(), entries };
         this.writeSnapshot(snapshot);
         this.clearDirty();
-        // 条目变了（多半是 memory-tools 刚写过），目录索引也该重新拉一次
-        this.memory.invalidateIndex();
         return snapshot;
       })();
       const clear = () => {
@@ -778,4 +812,3 @@ export class NotionMemoryCache {
     }
   }
 }
-

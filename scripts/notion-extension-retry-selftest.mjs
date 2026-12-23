@@ -318,42 +318,19 @@ async function main() {
     installMemoryAndBlocks([memoryPage(PAGE_ID, "用户偏好深色主题")], () => jsonResponse(200, childrenResponse(["正文"])));
     const out = textOf(await memoryTools.recall.execute("1", { id: "#zzzzzz" }));
     assert.match(out, /没有找到 id=/);
-    assert.equal(fetchCount, 2, "记忆库 query + 目录表 query，都不该读正文");
+    assert.equal(fetchCount, 1, "只查主记忆库，不查已退役的第二张索引表，也不读正文");
   });
 
-  await test("recall 按目录行短 id 取回目录行原文", async () => {
-    const IDX_PAGE_ID = "413b4619-9bae-8177-892a-f4e14dd60ecd";
-    installFetch((n, args) => {
-      const url = String(args[0]);
-      if (url.includes("/children")) return jsonResponse(200, childrenResponse(["coding 全派 CA", "浏览器用 ego lite"]));
-      if (url.includes("413b4619-9bae-80ee-bde0-000bb0ba7fb0")) {
-        return jsonResponse(200, {
-          object: "list",
-          has_more: false,
-          results: [
-            {
-              object: "page",
-              id: IDX_PAGE_ID,
-              properties: {
-                名称: { title: [{ plain_text: "memory 20" }] },
-                分组: { select: { name: "memory" } },
-                内容: { rich_text: [{ plain_text: "20 条事实与配置，逐条见页面正文" }] },
-                关键词: { rich_text: [{ plain_text: "coding,委派" }] },
-              },
-            },
-          ],
-        });
-      }
-      void n;
-      return jsonResponse(200, { object: "list", results: [memoryPage(PAGE_ID, "用户偏好深色主题")], has_more: false });
-    });
-    const out = textOf(await memoryTools.recall.execute("1", { id: "#d60ecd" }));
-    assert.match(out, /这是记忆目录的一行/);
-    assert.match(out, /\[memory\] memory 20/);
-    assert.match(out, /20 条事实与配置，逐条见页面正文/);
-    assert.match(out, /#d60ecd/);
+  await test("recall 支持按条目短 ID 前缀取回原文", async () => {
+    const customPage = memoryPage(PAGE_ID, "胡同学用 cf 指 Cloudflare", "memory");
+    customPage.properties.ID = { rich_text: [{ plain_text: "mv511m9x7k2p" }] };
+    installMemoryAndBlocks([customPage], () => jsonResponse(200, childrenResponse(["补充：gh 指 GitHub"])));
+    const out = textOf(await memoryTools.recall.execute("1", { id: "#mv511m" }));
+    assert.match(out, /mv511m9x7k2p/);
+    assert.match(out, /胡同学用 cf 指 Cloudflare/);
     assert.match(out, /页面正文要点/);
-    assert.match(out, /coding 全派 CA/, "目录行正文按块顺序取到");
+    assert.match(out, /补充：gh 指 GitHub/);
+    assert.equal(fetchCount, 2, "一次记忆库 query + 一次页面正文");
   });
 
   await test("recall query 精确命中 ≤3 条时也附正文", async () => {

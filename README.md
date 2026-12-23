@@ -202,9 +202,10 @@ src/
   notifications.ts 持久回执 outbox
   protocol.ts 回复渠道的共享类型与校验
   memory.ts  Pi 会话文件路径 + 本地长期归档读取兜底
-  notion-memory.ts  Notion Memory 读取、相关性选择与注入
-  store.ts   对话记录（页面显示用）
-  tasks.ts   定时任务调度（交互任务优先）
+  notion-memory.ts  Notion Memory 读取与书本式目录（Book TOC）生成
+  dreaming.ts 周期记忆整理前的离线 dreaming 核对入口
+  store.ts   对话记录与安全原子归档（页面显示用）
+  tasks.ts   定时任务调度（状态持久化、周期补跑、交互任务优先）
   uploads.ts 上传文件落地：图片直传、文档先取文
   docparse.ts PDF/Word/Excel/PPT 取文
   video.ts   视频链接只抓平台已有字幕（yt-dlp --write-subs），不下载视频/音频、不做语音识别
@@ -253,7 +254,8 @@ pa 会自行调用 `video_subtitle` 读取平台已有字幕，再在当前对�
 - `remember` / `recall` / `forget` 直接读写 Notion；`forget` 只把状态改为 archived，页面保留可恢复。
 - `remember` 会跨类型查重：同类型高度相似自动更新；跨类型相似会返回候选，按情况用 `merge_with` 合并/改类型，或用 `link_to` 新建并在 `依据` 字段关联，不再 memory/taste 各存一份。
 - taste/project 条目的原则保持短，项目细节放在页面正文；`关键词` 字段放 2–5 个检索词（项目名、主题、同义说法），按项目名也能找回。
-- 每轮对话由主程序从 Notion 取 active 条目，按相关性注入；profile 类型始终注入。
+- 每轮对话由主程序直接从 Notion active 条目生成书本式「[记忆目录]」：`taste` 偏好规则单行内联直接生效，`context` / `project` / `memory` 仅列单行标题、关键词与 `#ID`，需要细节时由模型按需调 `recall` 取全文（旧 `profile` 类型与第二张索引表已退役）。
+- 定时周整理支持 `dreaming: true` 前置核对（`scripts/dreaming.mjs` 带水位持久化与前后轮上下文），定时任务持久化运行状态到 `memory/tasks-state.json`，电脑关机错过触发窗口后开机自动补跑当前周期。
 - 本地 `memory/long-term/me.jsonl` 和 `taste.jsonl` 已冻结为 2026-10-22 前的只读归档，默认不读、不再写入。只有 Notion 读取失败，或用户问更早的旧事时，才用 `recall(source=archive)` 查本地。
 - `notion_search` / `notion_read` 用于读资料页；长期事实优先用 `recall`。
 

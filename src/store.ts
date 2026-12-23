@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync, appendFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync, appendFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
 import path from "node:path";
 
 /**
@@ -39,6 +40,7 @@ const COMPACT_THRESHOLD = 5000;
 
 export class ChatStore {
   private readonly file: string;
+  private lineCount?: number;
 
   constructor(file: string) {
     this.file = file;
@@ -73,6 +75,7 @@ export class ChatStore {
       ...msg,
     } as ChatMessage;
     appendFileSync(this.file, JSON.stringify(full) + "\n");
+    if (this.lineCount !== undefined) this.lineCount++;
     return full;
   }
 
@@ -84,25 +87,42 @@ export class ChatStore {
 
   /** 新对话：把当前记录归档到同目录的 archive/，页面重新从空开始（不真删，留个底）。 */
   clear(): void {
-    if (!existsSync(this.file)) return;
+    if (existsSync(this.file)) renameSync(this.file, this.archivePath());
+    this.lineCount = 0;
+  }
+
+  /** 常驻期间通过追加计数判断是否需要重新读盘。 */
+  compactIfNeeded(): boolean {
+    return (this.lineCount === undefined || this.lineCount > COMPACT_THRESHOLD) && this.compact();
+  }
+
+  /** 文件超过阈值时先归档旧记录，再原子替换展示日志。 */
+  compact(): boolean {
+    const lines = existsSync(this.file) ? readFileSync(this.file, "utf8").split("\n").filter((line) => line.trim()) : [];
+    this.lineCount = lines.length;
+    if (lines.length <= COMPACT_THRESHOLD) return false;
+    const keepFrom = lines.length - KEEP_ON_COMPACT;
+    writeLogAtomically(this.archivePath(), lines.slice(0, keepFrom).join("\n") + "\n");
+    writeLogAtomically(this.file, lines.slice(keepFrom).join("\n") + "\n");
+    this.lineCount = KEEP_ON_COMPACT;
+    return true;
+  }
+
+  private archivePath(): string {
     const dir = path.join(path.dirname(this.file), "archive");
     mkdirSync(dir, { recursive: true });
     const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-    try {
-      renameSync(this.file, path.join(dir, `chat-${stamp}.jsonl`));
-    } catch {
-      writeFileSync(this.file, "");
-    }
+    return path.join(dir, `chat-${stamp}-${randomUUID()}.jsonl`);
   }
+}
 
-  /** 文件过大时裁掉旧记录（启动时调用）。 */
-  compact(): boolean {
-    if (!existsSync(this.file)) return false;
-    const lines = readFileSync(this.file, "utf8").split("\n").filter((l) => l.trim());
-    if (lines.length <= COMPACT_THRESHOLD) return false;
-    const kept = lines.slice(-KEEP_ON_COMPACT);
-    writeFileSync(this.file, kept.join("\n") + "\n");
-    return true;
+function writeLogAtomically(file: string, text: string): void {
+  const temp = `${file}.${randomUUID()}.tmp`;
+  try {
+    writeFileSync(temp, text, { encoding: "utf8", flag: "wx", flush: true });
+    renameSync(temp, file);
+  } finally {
+    if (existsSync(temp)) rmSync(temp, { force: true });
   }
 }
 
