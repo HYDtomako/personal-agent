@@ -468,10 +468,13 @@ async function mainFixtureTests() {
   copyFileSync(path.join(projectRoot, "app", "runtime.mjs"), path.join(root, "app", "runtime.mjs"));
   const fakePi = path.join(root, "fake-pi.mjs");
   const callsFile = path.join(root, "fake-pi-calls.jsonl");
-  writeFileSync(fakePi, `import { appendFileSync } from "node:fs";
+  writeFileSync(fakePi, `import { appendFileSync, existsSync, readFileSync } from "node:fs";
 const id = process.env.PI_REQUEST_ID;
 if (!id) throw new Error("fakePi requires PI_REQUEST_ID; this fixture only permits ordinary PA requests");
-appendFileSync(${JSON.stringify(callsFile)}, JSON.stringify({ requestId: id, cwd: process.cwd(), args: process.argv.slice(2), pid: process.pid }) + "\\n");
+const appendIdx = process.argv.indexOf("--append-system-prompt");
+const appendSystemPromptFile = appendIdx >= 0 ? process.argv[appendIdx + 1] : undefined;
+const appendSystemPrompt = appendSystemPromptFile && existsSync(appendSystemPromptFile) ? readFileSync(appendSystemPromptFile, "utf8") : undefined;
+appendFileSync(${JSON.stringify(callsFile)}, JSON.stringify({ requestId: id, cwd: process.cwd(), args: process.argv.slice(2), pid: process.pid, appendSystemPromptFile, appendSystemPrompt }) + "\\n");
 const text = "fakePi echoed PI_REQUEST_ID=" + id;
 const mode = process.env.PI_REQUEST_TEXT;
 if (mode?.startsWith("fixture-cua-")) {
@@ -579,7 +582,10 @@ syncBuiltinESMExports();
       assert.equal(retried.status, "completed");
       const invocations = jsonLines(callsFile);
       assert.equal(invocations.length, 1, "幂等重试不能再次 spawn fakePi");
-      assert(invocations[0].args.at(-1).includes(`> 引文 🐈\n>     const n = 1;\n\n本轮消息：\n${input.text}`));
+      assert.equal(invocations[0].args.at(-1), `来自 胡同学：\n引用原文（仅作本轮参考）：\n> 引文 🐈\n>     const n = 1;\n\n本轮消息：\n${input.text}`, "无动态背景时用户 prompt 保持干净，不含静态提示与尾随空行");
+      assert(!invocations[0].args.at(-1).includes("[系统执行约定]") && !invocations[0].args.at(-1).includes("[CUA]") && !invocations[0].args.at(-1).includes("[记忆目录]"));
+      assert(invocations[0].appendSystemPrompt?.includes("[系统执行约定]") && invocations[0].appendSystemPrompt?.includes("[CUA]"), "静态提示段应经 --append-system-prompt 传入");
+      assert(invocations[0].appendSystemPromptFile && !existsSync(invocations[0].appendSystemPromptFile), "临时系统提示文件应在轮次结束后自动清理");
       assert.equal(invocations[0].requestId, accepted.id);
       assert.equal(path.resolve(invocations[0].cwd), path.join(root, "workspace"));
       const sessionIndex = invocations[0].args.indexOf("--session");

@@ -1,4 +1,8 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { unlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { StringDecoder } from "node:string_decoder";
 import { ExecutionMonitor, type ExecutionLimits, type PiUsage, type RunMetrics, type StopReason } from "./execution-monitor.ts";
@@ -51,6 +55,8 @@ export interface RunOptions extends ExecutionLimits {
   /** 单轮系统上下文，不由模型参数提供。 */
   env?: Record<string, string>;
   tools?: string[];
+  /** 静态系统提示追加段（写入临时 UTF-8 文件经 `--append-system-prompt` 传入，利于 Prefix Cache 复用且不写入会话消息）。 */
+  appendSystemPrompt?: string;
 }
 
 export interface RunnerOptions extends ExecutionLimits {
@@ -179,14 +185,33 @@ export class PiRunner {
     if (job.model) args.push("--model", job.model);
     if (job.sessionFile) args.push("--session", job.sessionFile);
     else args.push("--no-session");
+    let appendPromptFile: string | undefined;
+    const cleanupAppendPrompt = () => {
+      if (!appendPromptFile) return;
+      const target = appendPromptFile;
+      appendPromptFile = undefined;
+      try { unlinkSync(target); } catch { /* 临时提示文件已清理或不存在 */ }
+    };
+    const appendText = job.appendSystemPrompt?.trim();
+    if (appendText) {
+      appendPromptFile = path.join(tmpdir(), `pi-append-prompt-${randomUUID()}.txt`);
+      writeFileSync(appendPromptFile, appendText, "utf8");
+      args.push("--append-system-prompt", appendPromptFile);
+    }
     for (const file of job.attachPaths ?? []) args.push("@" + file);
     args.push(job.prompt);
 
-    const child = spawn(this.opts.command, args, {
-      cwd: this.opts.cwd, windowsHide: true, detached: process.platform !== "win32",
-      stdio: ["ignore", "pipe", "pipe"],
-      env: { ...process.env, ...(this.opts.env ?? {}), ...(job.env ?? {}), PI_USER_ID: job.userId ?? "" },
-    });
+    let child: ChildProcess;
+    try {
+      child = spawn(this.opts.command, args, {
+        cwd: this.opts.cwd, windowsHide: true, detached: process.platform !== "win32",
+        stdio: ["ignore", "pipe", "pipe"],
+        env: { ...process.env, ...(this.opts.env ?? {}), ...(job.env ?? {}), PI_USER_ID: job.userId ?? "" },
+      });
+    } catch (error) {
+      cleanupAppendPrompt();
+      throw error;
+    }
     this.running.add(child);
     let stopped: { reason: StopReason; error: string } | undefined;
     let finished = false;
@@ -286,10 +311,14 @@ export class PiRunner {
       });
       child.stderr.setEncoding("utf8");
       child.stderr.on("data", (chunk: string) => { if (stderr.length < 8000) stderr = (stderr + chunk).slice(0, 8000); });
-      child.on("error", (error) => { spawnError = "无法启动 pi: " + error.message; });
+      child.on("error", (error) => {
+        cleanupAppendPrompt();
+        spawnError = "无法启动 pi: " + error.message;
+      });
       // close 在 stdout/stderr 结束后触发；exit 可能早于最后一个 JSON 事件。
       child.once("close", (code) => {
         if (finished) return;
+        cleanupAppendPrompt();
         buffer += decoder.end();
         if (!stopped) parse(buffer); // 兼容最后一行没有换行。
         finished = true;

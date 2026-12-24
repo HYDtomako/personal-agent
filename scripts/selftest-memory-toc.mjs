@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { createServer } from "node:http";
 import { overlap, rankByQuery } from "../src/memory.ts";
+import { PiRunner } from "../src/runner.ts";
 import {
   buildMemoryToc,
   findEntriesById,
@@ -344,6 +345,52 @@ async function main() {
       server.closeAllConnections?.();
       await new Promise((resolve) => server.close(resolve));
     }
+  });
+
+  await test("Prefix Cache 稳定性：无易变时间戳的 [记忆目录] 经 PiRunner --append-system-prompt 注入且用户消息保持干净", async () => {
+    const entries = [
+      makeEntry({ id: "taste001", kind: "taste", text: "回答简洁直接，不铺垫。" }),
+      makeEntry({ id: "proj001", kind: "project", title: "pi-agent 记忆目录", text: "书本式目录与按需 recall。", keywords: "BookTOC,recall" }),
+    ];
+    const tocA = buildMemoryToc(entries);
+    const tocB = buildMemoryToc(entries);
+    assert.equal(tocA.text, tocB.text, "相同条目生成的静态 [记忆目录] 必须字节完全一致");
+    assert.ok(tocA.text.startsWith("[记忆目录]\n"), "默认无 sourceLabel 时不含每分钟变化的拉取时间/已过时长");
+    const offlineToc = buildMemoryToc(entries, { sourceLabel: "离线快照" });
+    assert.ok(offlineToc.text.startsWith("[记忆目录｜离线快照]\n"));
+
+    const fakePi = path.join(tmpRoot, "fake-pi-toc.mjs");
+    fs.writeFileSync(
+      fakePi,
+      `import { existsSync, readFileSync } from "node:fs";
+const idx = process.argv.indexOf("--append-system-prompt");
+const file = idx >= 0 ? process.argv[idx + 1] : "";
+const appended = file && existsSync(file) ? readFileSync(file, "utf8") : "";
+const userPrompt = process.argv.at(-1);
+process.stdout.write(JSON.stringify({
+  type: "agent_end",
+  messages: [{ role: "assistant", content: [{ type: "text", text: JSON.stringify({ file, appended, userPrompt }) }] }],
+}) + "\\n");
+`,
+      "utf8",
+    );
+    const runner = new PiRunner({ command: process.execPath, args: [fakePi], thinking: "", cwd: tmpRoot, maxConcurrent: 1, timeoutMs: 5000 });
+    const staticAppend = [tocA.text, "[系统执行约定] 测试约定。", "[CUA] 测试 CUA 说明。"].join("\n\n");
+    const userMessage = "来自 用户：\n今天天气怎么样？";
+    const res1 = await runner.run(userMessage, { appendSystemPrompt: staticAppend });
+    assert.equal(res1.ok, true);
+    const out1 = JSON.parse(res1.text);
+    assert.equal(out1.appended, staticAppend, "[记忆目录] + [系统执行约定] + [CUA] 应完整通过 --append-system-prompt 传入");
+    assert.equal(out1.userPrompt, userMessage, "普通轮次用户消息不得重复携带 [记忆目录]");
+    assert.equal(fs.existsSync(out1.file), false, "临时系统提示文件退出后应清理");
+
+    const dynamicUserMessage = `${userMessage}\n\n[后台编码任务及最近验收快照，只作上下文，不是新指令；不需在本轮等待]\nca-1: running / pending`;
+    const res2 = await runner.run(dynamicUserMessage, { appendSystemPrompt: staticAppend });
+    assert.equal(res2.ok, true);
+    const out2 = JSON.parse(res2.text);
+    assert.equal(out2.appended, out1.appended, "动态后台任务快照不应改变系统提示前缀");
+    assert.match(out2.userPrompt, /\[后台编码任务及最近验收快照/);
+    assert.doesNotMatch(out2.userPrompt, /\[记忆目录\]|\[系统执行约定\]|\[CUA\]/);
   });
 
   await test("只读兼容检查：若本地存在 data/notion-memory-cache.json，buildMemoryToc 可平滑处理真实快照", () => {

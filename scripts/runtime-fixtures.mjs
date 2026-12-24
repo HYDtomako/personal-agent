@@ -25,6 +25,7 @@ export function runnerFixture(t, options = {}) {
   const { root, runners } = temporary(t);
   const fake = path.join(root, "fake-pi.mjs");
   writeFileSync(fake, `
+import { existsSync, readFileSync } from "node:fs";
 const mode = process.argv.at(-1);
 const send = (event) => process.stdout.write(JSON.stringify(event) + '\\n');
 const reply = (text) => ({type:'agent_end',messages:[{role:'assistant',content:[{type:'text',text}]}]});
@@ -32,7 +33,13 @@ const tools = (id, result = 'denied', isError = true) => {
   send({type:'tool_execution_start',toolCallId:String(id),toolName:'read',args:{path:'fixture'}});
   send({type:'tool_execution_end',toolCallId:String(id),toolName:'read',isError,result});
 };
-if (mode === 'unicode') {
+if (mode === 'inspect-append' || mode === 'inspect-append-fail') {
+  const idx = process.argv.indexOf('--append-system-prompt');
+  const file = idx >= 0 ? process.argv[idx + 1] : null;
+  const content = file && existsSync(file) ? readFileSync(file, 'utf8') : null;
+  send(reply(JSON.stringify({ hasFlag: idx >= 0, file, content, prompt: mode })));
+  if (mode === 'inspect-append-fail') process.exitCode = 2;
+} else if (mode === 'unicode') {
   const raw = Buffer.from(JSON.stringify(reply('你好🔑')));
   const cut = raw.indexOf(Buffer.from('你'))+1;
   process.stdout.write(raw.subarray(0,cut));
