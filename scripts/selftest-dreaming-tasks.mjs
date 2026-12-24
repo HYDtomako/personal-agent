@@ -295,7 +295,7 @@ try {
     assert.match(PHASE2_INSTRUCTIONS, /assistant.*仅.*理解/);
   });
 
-  await check("dreaming 移除 --thinking off、沿用配置 thinking，并跳过 legacy profile", () => {
+  await check("dreaming 移除 --thinking off、沿用配置 thinking，并跳过 legacy profile/context", () => {
     const argsWithThinking = buildReviewArgs(
       { args: ["cli.js"], thinking: "high", defaultModel: "deepseek-flash", models: { "deepseek-flash": "deepseek-flash" } },
       "sys",
@@ -312,9 +312,9 @@ try {
       { id: "2", kind: "taste", text: "简洁回复" },
       { id: "3", kind: "memory", text: "配置信息" },
       { id: "4", kind: "project", text: "项目状态" },
-      { id: "5", kind: "context", text: "短期进展" },
+      { id: "5", kind: "context", text: "旧短期进展" },
     ]);
-    assert.deepEqual(active.map((e) => e.id), ["2", "3", "4", "5"]);
+    assert.deepEqual(active.map((e) => e.id), ["2", "3", "4"]);
   });
 
   await check("dreaming.mjs --dry-run 可直接 CLI 运行且不修改状态文件或报告", () => {

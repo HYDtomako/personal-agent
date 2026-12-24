@@ -9,7 +9,7 @@
  *
  * 目录与检索：
  *  - 主进程直接从 Memory 库 active 条目自动生成 [记忆目录]，不再维护独立第二张目录表。
- *  - profile 类型已退役，禁止通过 remember 写入；读取/归档仍兼容历史 profile 行。
+ *  - 仅保留 3 类可写记忆：memory / taste / project；profile 与 context 已退役禁止写入，读取/归档仍兼容历史行。
  *
  * 身份：使用者标识由主程序经 PI_USER_ID 注入；Notion 配置经
  * NOTION_TOKEN / NOTION_MEMORY_DS / NOTION_MEMORY_DB 注入。
@@ -60,9 +60,9 @@ const MAX_LIST_LINES = 100;
 const RECALL_MIN_SCORE = 0.05;
 const RECALL_TOP_RATIO = 0.2;
 
-export const WRITABLE_KINDS = ["memory", "taste", "project", "context"] as const;
+export const WRITABLE_KINDS = ["memory", "taste", "project"] as const;
 export type WritableKind = (typeof WRITABLE_KINDS)[number];
-const ALL_KINDS = ["memory", "taste", "project", "context", "profile"] as const;
+const ALL_KINDS = ["memory", "taste", "project", "profile", "context"] as const;
 type StoredKind = (typeof ALL_KINDS)[number];
 
 interface Entry {
@@ -637,7 +637,7 @@ const SCHEMA_REMEMBER = {
       type: "string",
       enum: WRITABLE_KINDS,
       description:
-        "类型：memory=长期事实与配置（默认），taste=回答/做事偏好（一句话原则），project=项目约定与状态（上限 10 条、单条 ≤200 字），context=有时效/进行中的短期上下文（14 天 TTL，过期归档）。profile 已退役不可写。",
+        "类型（仅 3 类）：memory=长期事实与配置（默认），taste=回答/做事偏好（一句话原则），project=项目约定与状态（上限 10 条、单条 ≤200 字）。profile 与 context 已退役不可写，临时/一次性事项不入长期记忆。",
     },
     merge_with: {
       type: "string",
@@ -668,7 +668,7 @@ const SCHEMA_RECALL = {
       description: "Memory 条目 ID、短 ID 前缀（如 #mv511m 或 mv511m）或 Notion 页面 ID（含末 6 位短 ID）",
     },
     query: { type: "string", description: "检索关键词（支持多词检索，如「cf 博客」或「kimi 委派」）" },
-    kind: { type: "string", enum: ALL_KINDS, description: "可选：只查某一类（含历史 profile 兼容读取）" },
+    kind: { type: "string", enum: ALL_KINDS, description: "可选：只查某一类（含历史 profile/context 兼容读取）" },
     source: {
       type: "string",
       enum: ["notion", "archive"],
@@ -692,8 +692,8 @@ export default function memoryToolsExtension(pi: ExtensionAPI) {
     name: "remember",
     label: "Remember",
     description:
-      "写入或更新一条 Notion 长期记忆。写入前先检查本轮 [记忆目录]，同主题条目（含缩写/别名如 cf 与 Cloudflare、ca 与 pa）务必用 merge_with 合并更新，不要重复新建；建议提供 10-20 字简洁 title。分类：memory=事实配置，taste=偏好原则，project=项目约定（上限 10 条、单条 ≤200 字），context=短期进行中事项（14 天 TTL）；profile 已退役不可写。不存一次性链接清单、单次 PR/排错日志、一次性外部事务、SYSTEM.md 已有规则或未采纳的外部观点。",
-    promptSnippet: "remember: persist or merge an entry in Notion memory (check [记忆目录] first, merge_with same-topic entries, pass 10-20 char title)",
+      "写入或更新一条 Notion 长期记忆。写入前先检查本轮 [记忆目录]，同主题条目（含缩写/别名如 cf 与 Cloudflare、ca 与 pa）务必用 merge_with 合并更新，不要重复新建；建议提供 10-20 字简洁 title。仅 3 类：memory=事实配置，taste=偏好原则，project=项目约定（上限 10 条、单条 ≤200 字）；profile 与 context 已退役不可写，临时/一次性事项不入长期记忆。不存一次性链接清单、单次 PR/排错日志、一次性外部事务、SYSTEM.md 已有规则、代码做不到的能力或未采纳的外部观点。",
+    promptSnippet: "remember: persist or merge an entry in Notion memory (3 kinds: memory/taste/project; check [记忆目录] first, merge_with same-topic entries, pass 10-20 char title)",
     parameters: SCHEMA_REMEMBER,
     async execute(_id, params) {
       const problem = configured();
@@ -705,7 +705,12 @@ export default function memoryToolsExtension(pi: ExtensionAPI) {
       const rawKind = params.kind === undefined ? undefined : String(params.kind).trim();
       if (rawKind === "profile") {
         return text(
-          "profile 类型已退役，不再允许写入。常驻系统规则请写在 SYSTEM.md；偏好请用 taste，事实请用 memory，项目请用 project，短期事项请用 context。",
+          "profile 类型已退役，不再允许写入。常驻系统规则请写在 SYSTEM.md；偏好请用 taste，事实请用 memory，项目请用 project。",
+        );
+      }
+      if (rawKind === "context") {
+        return text(
+          "context 类型已退役，不再允许写入。临时或一次性事项不要存入长期记忆；长期偏好请用 taste，长期事实请用 memory，稳定项目约定请用 project。",
         );
       }
       if (rawKind && !WRITABLE_KINDS.includes(rawKind as WritableKind)) {
@@ -734,7 +739,10 @@ export default function memoryToolsExtension(pi: ExtensionAPI) {
         }
         const capErr = checkProjectCap(entries, kind, target.pageId);
         if (capErr) return text(capErr);
-        const scope = target.kind === "profile" ? scopeOf(raw, kind) : target.scope || scopeOf(raw, kind);
+        const scope =
+          target.kind === "profile" || target.kind === "context"
+            ? scopeOf(raw, kind)
+            : target.scope || scopeOf(raw, kind);
         const basis = target.basis;
         const mergedKeywords = keywords || target.keywords;
         const nextTitle = titleOf(raw, explicitTitle);
@@ -920,7 +928,8 @@ export default function memoryToolsExtension(pi: ExtensionAPI) {
   pi.registerTool({
     name: "forget",
     label: "Forget",
-    description: "按用户要求归档一条长期记忆（支持 ID、短 ID 或文本片段），条目可恢复。",
+    description:
+      "归档一条长期记忆（支持 ID、短 ID 或文本片段，页面保留可恢复）。仅在满足以下任一条件时归档：① 用户明确结束/放弃/叫停该事项（叫停单次操作不归档整个项目）；② 可核验的过期/失效（截止已过、关联页或仓库已删、被新代码/配置替代）；③ 已被合并、替代或收进 SYSTEM.md；④ 明显误入（命中一次性链接清单、单次 PR/排错日志、一次性外部事务、代码做不到的能力等黑名单）。绝不因很久没提或召回频率低就归档；不确定的 project 先问用户，不擅自归档。",
     promptSnippet: "forget: archive an entry in Notion memory",
     parameters: SCHEMA_FORGET,
     async execute(_id, params) {

@@ -137,9 +137,9 @@ export function computeScanWindow({
   return { start: new Date(savedMs), end, source: "state", clamped: false };
 }
 
-/** 优雅跳过已退役的 legacy profile 条目。 */
+/** 优雅跳过已退役的 legacy profile / context 条目。 */
 export function filterActiveMemories(entries) {
-  return (entries ?? []).filter((entry) => entry && entry.kind !== "profile");
+  return (entries ?? []).filter((entry) => entry && entry.kind !== "profile" && entry.kind !== "context");
 }
 
 /** 裁剪上下文单条文本，保留可读长度。 */

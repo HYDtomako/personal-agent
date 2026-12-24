@@ -13,14 +13,14 @@ import { Agent as HttpsAgent, request as httpsRequest } from "node:https";
  *  - 不再维护第二张 Notion「记忆目录」表，也不再按二元组覆盖率硬截断 800 字。
  *  - 直接基于 active Memory 条目生成一份紧凑目录：
  *    - `taste`：直接单行展开为行为偏好规则，靠模型语义始终生效
- *    - `context` / `project` / `memory`：单行目录（类型 + 标题/摘要 + 可选短关键词 + #ID），需要细节时由模型调 recall
- *  - 旧 `profile` 类型已退役：读取时宽容保留类型名以便跳过，不再注入目录。
+ *    - `project` / `memory`：单行目录（类型 + 标题/摘要 + 可选短关键词 + #ID），需要细节时由模型调 recall
+ *  - 旧 `profile` / `context` 类型已退役：读取时宽容保留类型名以便跳过，不再注入目录。
  */
 
-export const MEMORY_KINDS = ["memory", "taste", "project", "context"] as const;
+export const MEMORY_KINDS = ["memory", "taste", "project"] as const;
 export type MemoryKind = (typeof MEMORY_KINDS)[number];
-/** Notion 里可能残留旧的 `profile` 行：读取时宽容识别但不进入活跃目录。 */
-export type StoredMemoryKind = MemoryKind | "profile";
+/** Notion 里可能残留旧的 `profile` / `context` 行：读取时宽容识别但不进入活跃目录。 */
+export type StoredMemoryKind = MemoryKind | "profile" | "context";
 
 export interface NotionMemoryEntry {
   pageId: string;
@@ -63,14 +63,14 @@ export interface BuildMemoryTocOptions {
 export interface MemoryTocResult {
   /** 可直接注入提示词的 `[记忆目录]` 文本；无有效条目时为空串 */
   text: string;
-  /** 参与目录构建的活跃条目总数（不含 archived 与退役的 profile） */
+  /** 参与目录构建的活跃条目总数（不含 archived 与退役的 profile/context） */
   total: number;
   /** 实际放进目录文本的条目数 */
   included: number;
   /** 因字符预算未展开的条目数 */
   omitted: number;
-  /** 跳过渲染的旧 `profile` 条目数 */
-  skippedProfile: number;
+  /** 跳过渲染的退役类型（`profile` / `context`）条目数 */
+  skippedLegacy: number;
   /** 各活跃类型的条目数 */
   counts: Record<MemoryKind, number>;
 }
@@ -96,10 +96,10 @@ const MAX_TOC_KEYWORDS = 3;
 const MAX_TOC_KEYWORDS_CHARS = 24;
 const UUID_RE = /^[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}$/i;
 const ACTIVE_KIND_SET = new Set<string>(MEMORY_KINDS);
+const RETIRED_KIND_SET = new Set<string>(["profile", "context"]);
 
 const TOC_SECTIONS: ReadonlyArray<{ kind: MemoryKind; heading: string }> = [
   { kind: "taste", heading: "## 偏好（直接遵守）" },
-  { kind: "context", heading: "## 短期上下文（context）" },
   { kind: "project", heading: "## 项目（project）" },
   { kind: "memory", heading: "## 事实与配置（memory）" },
 ];
@@ -282,8 +282,8 @@ function formatIndexLine(entry: NotionMemoryEntry, maxSummaryChars: number, incl
   return `- [${entry.kind}] ${summary}${kw ? ` · ${kw}` : ""}${id ? ` #${id}` : ""}`;
 }
 
-function normalizeActiveKind(kind: unknown): MemoryKind | "profile" {
-  if (kind === "profile") return "profile";
+function normalizeStoredKind(kind: unknown): StoredMemoryKind {
+  if (typeof kind === "string" && RETIRED_KIND_SET.has(kind)) return kind as "profile" | "context";
   if (typeof kind === "string" && ACTIVE_KIND_SET.has(kind)) return kind as MemoryKind;
   return "memory";
 }
@@ -291,8 +291,8 @@ function normalizeActiveKind(kind: unknown): MemoryKind | "profile" {
 /**
  * 基于 active Memory 条目自动生成「书本目录（Book TOC）」：
  *  - `taste`：直接展开为单行规则，靠 LLM 语义始终生效
- *  - `context` / `project` / `memory`：紧凑单行索引（标题/摘要 + 可选短关键词 + #ID），需细节时调 recall
- *  - 旧 `profile` 行与 `archived` 行自动跳过，绝不抛错
+ *  - `project` / `memory`：紧凑单行索引（标题/摘要 + 可选短关键词 + #ID），需细节时调 recall
+ *  - 退役的 `profile` / `context` 行与 `archived` 行自动跳过，绝不抛错
  */
 export function buildMemoryToc(entries: NotionMemoryEntry[], opts: BuildMemoryTocOptions = {}): MemoryTocResult {
   const maxChars = Math.max(200, opts.maxChars ?? DEFAULT_TOC_MAX_CHARS);
@@ -301,35 +301,33 @@ export function buildMemoryToc(entries: NotionMemoryEntry[], opts: BuildMemoryTo
 
   const buckets: Record<MemoryKind, NotionMemoryEntry[]> = {
     taste: [],
-    context: [],
     project: [],
     memory: [],
   };
-  let skippedProfile = 0;
+  let skippedLegacy = 0;
   for (const entry of entries) {
     if (!entry || entry.status === "archived") continue;
     if (!cleanInline(entry.text) && !cleanInline(entry.title ?? "")) continue;
-    const kind = normalizeActiveKind(entry.kind);
-    if (kind === "profile") {
-      skippedProfile++;
+    const kind = normalizeStoredKind(entry.kind);
+    if (RETIRED_KIND_SET.has(kind)) {
+      skippedLegacy++;
       continue;
     }
-    buckets[kind].push({ ...entry, kind });
+    buckets[kind as MemoryKind].push({ ...entry, kind });
   }
 
   const counts: Record<MemoryKind, number> = {
     taste: buckets.taste.length,
-    context: buckets.context.length,
     project: buckets.project.length,
     memory: buckets.memory.length,
   };
-  const total = counts.taste + counts.context + counts.project + counts.memory;
+  const total = counts.taste + counts.project + counts.memory;
   if (total === 0) {
-    return { text: "", total: 0, included: 0, omitted: 0, skippedProfile, counts };
+    return { text: "", total: 0, included: 0, omitted: 0, skippedLegacy, counts };
   }
 
   const headerTitle = opts.sourceLabel ? `[记忆目录｜${opts.sourceLabel}]` : "[记忆目录]";
-  const header = `${headerTitle}\n以下偏好直接遵守；项目/事实/短期上下文仅列目录，需细节时调 recall（传 #ID 或关键词）。`;
+  const header = `${headerTitle}\n以下偏好直接遵守；项目/事实仅列目录，需细节时调 recall（传 #ID 或关键词）。`;
 
   const renderAll = (tasteChars: number, summaryChars: number, includeKeywords: boolean): string => {
     const sections: string[] = [header];
@@ -349,7 +347,7 @@ export function buildMemoryToc(entries: NotionMemoryEntry[], opts: BuildMemoryTo
   // 第 1 档：完整渲染（展开 taste + 带短关键词的索引行）
   const full = renderAll(baseTasteChars, baseSummaryChars, true);
   if (full.length <= maxChars) {
-    return { text: full, total, included: total, omitted: 0, skippedProfile, counts };
+    return { text: full, total, included: total, omitted: 0, skippedLegacy, counts };
   }
 
   // 第 2 档：先收紧行宽并省去可选关键词，优先保留全部条目在场
@@ -357,10 +355,10 @@ export function buildMemoryToc(entries: NotionMemoryEntry[], opts: BuildMemoryTo
   const tightSummary = Math.min(baseSummaryChars, 28);
   const compact = renderAll(tightTaste, tightSummary, false);
   if (compact.length <= maxChars) {
-    return { text: compact, total, included: total, omitted: 0, skippedProfile, counts };
+    return { text: compact, total, included: total, omitted: 0, skippedLegacy, counts };
   }
 
-  // 第 3 档：按优先级（taste → context → project → memory）逐条填入，并在预算内留出省略提示
+  // 第 3 档：按优先级（taste → project → memory）逐条填入，并在预算内留出省略提示
   const footerFor = (omittedCount: number) => `\n\n（另有 ${omittedCount} 条未展开，可用 recall 按关键词或类型检索）`;
   const reserve = footerFor(total).length;
   const effectiveLimit = Math.max(header.length, maxChars - reserve);
@@ -399,7 +397,7 @@ export function buildMemoryToc(entries: NotionMemoryEntry[], opts: BuildMemoryTo
     const footer = footerFor(omitted);
     if (text.length + footer.length <= maxChars) text += footer;
   }
-  return { text, total, included, omitted, skippedProfile, counts };
+  return { text, total, included, omitted, skippedLegacy, counts };
 }
 
 function toEntry(page: NotionPage): NotionMemoryEntry | undefined {
@@ -409,7 +407,7 @@ function toEntry(page: NotionPage): NotionMemoryEntry | undefined {
   const text = content || title;
   if (!text) return undefined;
   const rawKind = selectProp(props["类型"]) || "memory";
-  const kind: StoredMemoryKind = normalizeActiveKind(rawKind);
+  const kind: StoredMemoryKind = normalizeStoredKind(rawKind);
   return {
     pageId: page.id,
     id: textProp(props["ID"]).trim() || page.id,

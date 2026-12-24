@@ -452,8 +452,8 @@ async function handleRequest(request: ConversationRequest): Promise<Conversation
         memorySource = loaded.label;
         log(
           `[memory] ${loaded.label} 生成目录 ${toc.included}/${toc.total} 条` +
-            `（taste=${toc.counts.taste} context=${toc.counts.context} project=${toc.counts.project} memory=${toc.counts.memory}` +
-            `${toc.skippedProfile ? ` skippedProfile=${toc.skippedProfile}` : ""}${toc.omitted ? ` omitted=${toc.omitted}` : ""}），` +
+            `（taste=${toc.counts.taste} project=${toc.counts.project} memory=${toc.counts.memory}` +
+            `${toc.skippedLegacy ? ` skippedLegacy=${toc.skippedLegacy}` : ""}${toc.omitted ? ` omitted=${toc.omitted}` : ""}），` +
             `${memoryToc.length} 字${loaded.stale ? "（stale，本轮刷新失败）" : ""}`,
         );
       } else {

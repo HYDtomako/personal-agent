@@ -292,7 +292,7 @@ async function main() {
     }
   });
 
-  await test("直接从主库 active 条目生成书本目录（不再请求第二张索引表，跳过旧 profile）", async () => {
+  await test("直接从主库 active 条目生成书本目录（不再请求第二张索引表，跳过退役 profile/context）", async () => {
     clock = new Date("2026-11-01T10:00:00").getTime();
     const files = paths("toc");
     const server = await fakeNotion(
@@ -303,6 +303,7 @@ async function main() {
           entryPage("proj-1", "pi-agent 本地助手项目，支持后台委派与记忆检索", "project", "pi-agent 项目"),
           entryPage("mem-1", "胡同学用 cf 指 Cloudflare", "memory", "cf 简称"),
           entryPage("prof-1", "旧的 profile 条目，应被安全跳过", "profile", "旧画像"),
+          entryPage("ctx-1", "旧的 context 条目，应被安全跳过", "context", "旧上下文"),
         ),
     );
     const memory = newMemory(server.baseUrl);
@@ -310,15 +311,15 @@ async function main() {
     try {
       const loaded = await cache.load();
       assert.equal(server.requests, 1, "只请求一次主记忆库，不查已退役的第二张索引表");
-      assert.equal(loaded.entries.length, 4);
+      assert.equal(loaded.entries.length, 5);
       assert.equal(loaded.entries[1].title, "pi-agent 项目");
       const toc = buildMemoryToc(loaded.entries, { sourceLabel: loaded.label });
-      assert.equal(toc.total, 3, "旧 profile 不计入活跃目录");
-      assert.equal(toc.skippedProfile, 1, "应统计跳过的旧 profile 条数");
+      assert.equal(toc.total, 3, "退役 profile/context 不计入活跃目录");
+      assert.equal(toc.skippedLegacy, 2, "应统计跳过的退役条目数");
       assert.match(toc.text, /回答先给结论再展开细节 #taste-1/, "taste 规则应直接内联展示");
       assert.match(toc.text, /\[project\] pi-agent 项目 #proj-1/, "project 应使用名称生成单行索引");
       assert.match(toc.text, /\[memory\] cf 简称 #mem-1/, "memory 应使用名称生成单行索引");
-      assert.doesNotMatch(toc.text, /prof-1|旧的 profile/, "退役 profile 不应出现在目录中");
+      assert.doesNotMatch(toc.text, /prof-1|旧的 profile|ctx-1|旧的 context/, "退役 profile/context 不应出现在目录中");
       assert.equal(server.requests, 1, "生成目录零额外网络请求");
     } finally {
       memory.close();

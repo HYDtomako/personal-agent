@@ -50,12 +50,13 @@ function makeEntry(overrides = {}) {
 }
 
 async function main() {
-  await test("MEMORY_KINDS 不再包含 profile", () => {
-    assert.deepEqual([...MEMORY_KINDS], ["memory", "taste", "project", "context"]);
+  await test("MEMORY_KINDS 仅保留 3 种活跃类型（不含 profile 与 context）", () => {
+    assert.deepEqual([...MEMORY_KINDS], ["memory", "taste", "project"]);
     assert.ok(!MEMORY_KINDS.includes("profile"));
+    assert.ok(!MEMORY_KINDS.includes("context"));
   });
 
-  await test("buildMemoryToc: taste 内联、context/project/memory 紧凑单行、legacy profile 安全跳过", () => {
+  await test("buildMemoryToc: taste 内联、project/memory 紧凑单行、legacy profile/context 安全跳过", () => {
     const entries = [
       makeEntry({
         id: "mxodg0tbsbti",
@@ -66,9 +67,9 @@ async function main() {
       makeEntry({
         id: "mxctx0000001",
         kind: "context",
-        title: "本周周五前交博客初稿",
-        text: "本周五之前要把 Agent Sandbox 笔记整理成初稿发出。",
-        keywords: "博客,初稿,Sandbox",
+        title: "已退役的短期上下文",
+        text: "历史残留的 context 条目，应被安全跳过。",
+        keywords: "临时,旧上下文",
       }),
       makeEntry({
         id: "mxzgl3g6f8ji",
@@ -100,33 +101,32 @@ async function main() {
     ];
 
     const toc = buildMemoryToc(entries, { sourceLabel: "Notion 权威（10:00 拉取）" });
-    assert.equal(toc.total, 4);
-    assert.equal(toc.included, 4);
+    assert.equal(toc.total, 3);
+    assert.equal(toc.included, 3);
     assert.equal(toc.omitted, 0);
-    assert.equal(toc.skippedProfile, 1);
-    assert.deepEqual(toc.counts, { taste: 1, context: 1, project: 1, memory: 1 });
+    assert.equal(toc.skippedLegacy, 2);
+    assert.deepEqual(toc.counts, { taste: 1, project: 1, memory: 1 });
 
-    assert.ok(toc.text.startsWith("[记忆目录｜Notion 权威（10:00 拉取）]\n"));
+    assert.ok(toc.text.startsWith("[记忆目录｜Notion 权威（10:00 拉取）]\n以下偏好直接遵守；项目/事实仅列目录"));
     // taste 完整规则直接内联
     assert.match(toc.text, /## 偏好（直接遵守）\n- 给他写文章、博客不要动不动分小段，只有并列要点、列表、代码块才分开。 #mxodg0tbsbti/);
-    // context 使用 title，且关键词自动去重掉已在标题里出现的「博客/初稿」
-    assert.match(toc.text, /## 短期上下文（context）\n- \[context\] 本周周五前交博客初稿 · Sandbox #mxctx0000001/);
     // project 使用 title + 剩余短关键词 + #id
     assert.match(toc.text, /## 项目（project）\n- \[project\] Obelisk 历史会话检索 · codex\/agy #mxzgl3g6f8ji/);
     // memory 无 title 时从 text 生成紧凑摘要并带 #id
     assert.match(toc.text, /## 事实与配置（memory）\n- \[memory\] 胡同学以后用「cf」指 Cloudflare.* #mxbey0euoao1/);
-    // legacy profile 与 archived 不应出现
-    assert.doesNotMatch(toc.text, /pa-memory-profile-v1|旧常驻规则|退役的 profile|archived-001/);
+    // legacy profile / context 与 archived 不应出现
+    assert.doesNotMatch(toc.text, /短期上下文|mxctx0000001|pa-memory-profile-v1|旧常驻规则|退役的 profile|archived-001/);
   });
 
-  await test("buildMemoryToc: 仅剩 legacy profile 或空数组时返回空串且不抛错", () => {
-    const onlyProfile = buildMemoryToc([
+  await test("buildMemoryToc: 仅剩 legacy profile/context 或空数组时返回空串且不抛错", () => {
+    const onlyLegacy = buildMemoryToc([
       makeEntry({ id: "p1", kind: "profile", text: "旧规则" }),
+      makeEntry({ id: "c1", kind: "context", text: "旧上下文" }),
       makeEntry({ id: "a1", kind: "memory", status: "archived", text: "旧归档" }),
     ]);
-    assert.equal(onlyProfile.text, "");
-    assert.equal(onlyProfile.total, 0);
-    assert.equal(onlyProfile.skippedProfile, 1);
+    assert.equal(onlyLegacy.text, "");
+    assert.equal(onlyLegacy.total, 0);
+    assert.equal(onlyLegacy.skippedLegacy, 2);
     assert.equal(buildMemoryToc([]).text, "");
   });
 
