@@ -7,6 +7,10 @@
  *  - forget 只把页面状态改为 archived，不删除页面。
  *  - 本地 memory/long-term/*.jsonl 是 2026-10-22 前的只读归档，绝不写入。
  *
+ * 目录与检索：
+ *  - 主进程直接从 Memory 库 active 条目自动生成 [记忆目录]，不再维护独立第二张目录表。
+ *  - 仅保留 3 类可写记忆：memory / taste / project；profile 与 context 已退役禁止写入，读取/归档仍兼容历史行。
+ *
  * 身份：使用者标识由主程序经 PI_USER_ID 注入；Notion 配置经
  * NOTION_TOKEN / NOTION_MEMORY_DS / NOTION_MEMORY_DB 注入。
  */
@@ -20,7 +24,6 @@ interface ToolRegistration {
   label: string;
   description: string;
   promptSnippet: string;
-  promptGuidelines?: string[];
   parameters: Record<string, unknown>;
   execute(toolCallId: string, params: Record<string, unknown>): Promise<ToolResult>;
 }
@@ -33,6 +36,7 @@ interface ToolResult {
 import path from "node:path";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { rankByQuery } from "../../../src/memory.ts";
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(MODULE_DIR, "../../..");
@@ -40,8 +44,6 @@ const MEM_DIR = path.join(ROOT_DIR, "memory", "long-term");
 /** 主进程的 Notion 记忆缓存目录（见 src/notion-memory.ts 的 NotionMemoryCache） */
 const CACHE_DIR = path.join(ROOT_DIR, "data");
 const CACHE_DIRTY_FILE = path.join(CACHE_DIR, "notion-memory-cache.dirty");
-/** 「记忆目录」索引缓存标记：主进程看到它的 mtime 变化就丢掉目录缓存重新拉 */
-const INDEX_DIRTY_FILE = path.join(CACHE_DIR, "notion-memory-index.dirty");
 
 const TOKEN = (process.env.NOTION_TOKEN ?? "").trim();
 const DATA_SOURCE_ID = (process.env.NOTION_MEMORY_DS ?? "").trim();
@@ -50,35 +52,30 @@ const NOTION_API = "https://api.notion.com/v1";
 const NOTION_VERSION = "2025-09-03";
 const TIMEOUT_MS = 15_000;
 const MAX_TEXT_LEN = 400;
+const MAX_PROJECT_TEXT_LEN = 200;
+const MAX_PROJECT_ENTRIES = 10;
+const MAX_TITLE_LEN = 34;
+const MAX_BASIS_INPUT_LEN = 100;
+const MAX_BASIS_SNIPPET_LEN = 60;
+const MAX_BASIS_HISTORY = 3;
+const MAX_BASIS_TOTAL_LEN = 300;
+const DATE_PREFIX_RE = /^\d{4}-\d{2}-\d{2}\b/;
 const SIMILAR_THRESHOLD = 0.7;
 const MAX_LIST_LINES = 100;
-/**
- * 索引表（记忆目录）的列名与写法：和 src/notion-memory.ts 的 indexRowLine 同格式。
- * 标题列：新表叫「名称」，旧内联表叫「清单」，按顺序取第一个存在的（区分大小写）。
- */
-const INDEX_TITLE_PROPS = ["名称", "清单"] as const;
-const INDEX_GROUP_PROP = "分组";
-const INDEX_CONTENT_PROP = "内容";
-const INDEX_KEYWORDS_PROP = "关键词";
-/** 关键词拼接用的分隔符：与索引表现有写法一致 */
-const KEYWORD_SEPARATOR = "｜";
-/** 分类 → 目录行里那句中文说法（行内已有说法时以行内为准，不覆盖人手写的文案）。 */
-const KIND_LABELS: Record<Kind, string> = {
-  memory: "事实与配置",
-  taste: "怎么答、怎么做",
-  project: "项目状态",
-  profile: "每轮必带的架构规则",
-  context: "短期上下文",
-};
+const RECALL_MIN_SCORE = 0.05;
+const RECALL_TOP_RATIO = 0.2;
 
-const KINDS = ["memory", "taste", "project", "profile", "context"] as const;
-type Kind = (typeof KINDS)[number];
+export const WRITABLE_KINDS = ["memory", "taste", "project"] as const;
+export type WritableKind = (typeof WRITABLE_KINDS)[number];
+const ALL_KINDS = ["memory", "taste", "project", "profile", "context"] as const;
+type StoredKind = (typeof ALL_KINDS)[number];
 
 interface Entry {
   pageId: string;
   id: string;
+  title?: string;
   text: string;
-  kind: Kind;
+  kind: StoredKind;
   status: string;
   source: string;
   scope: string;
@@ -104,76 +101,30 @@ function configured(): string | undefined {
   return undefined;
 }
 
-/** 本扩展没有 pi 的日志通道：诊断写 stderr，不碰 stdout（那是 pi 的协议流）。 */
-function logLine(message: string): void {
-  try {
-    process.stderr.write(`[memory-tools] ${message}\n`);
-  } catch {
-    /* 日志失败不影响记忆 */
-  }
-}
-
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 /**
- * 写入成功后给主进程留标记：下一轮无视 TTL 重新拉一次 Notion，并清空
- * 「记忆目录」索引缓存（remember / forget 成功都走这里）。
+ * 写入成功后给主进程留标记：下一轮无视 TTL 重新拉一次 Notion 记忆并重建 [记忆目录]。
  * 本扩展跑在 pi 子进程里、主服务是另一个进程，只能靠文件通信；
  * 标记只是优化，写失败不影响记忆本身。
  */
 function markCacheDirty(): void {
-  touchDirtyFile(CACHE_DIRTY_FILE);
-  touchDirtyFile(INDEX_DIRTY_FILE);
-}
-
-/** touch 一个标记文件：失败只忽略（最坏情况是缓存多留一个 TTL）。 */
-function touchDirtyFile(file: string): void {
   try {
     mkdirSync(CACHE_DIR, { recursive: true });
-    writeFileSync(file, new Date().toISOString(), "utf8");
+    writeFileSync(CACHE_DIRTY_FILE, new Date().toISOString(), "utf8");
   } catch {
     /* 标记失败忽略 */
   }
 }
 
-/** 字符二元组集合（中文友好，无需分词）。 */
+/** 字符二元组集合（中文友好，无需分词），用于 remember 写入前去重。 */
 function bigrams(s: string): Set<string> {
   const t = s.replace(/[\s，。：；、！？,.:;!?()（）【】\[\]"'“”‘’]/g, "");
   const out = new Set<string>();
   for (let i = 0; i < t.length - 1; i++) out.add(t.slice(i, i + 2));
   return out;
-}
-
-/** 查询用的停用词/虚词：去掉它们，避免“日期/怎么/记住”造成假命中。 */
-const QUERY_STOP_WORDS = [
-  "之前", "现在", "以后", "以前", "为什么", "怎么", "什么", "如何", "哪里", "哪个",
-  "这个", "那个", "这些", "那些", "可以", "需要", "应该", "已经", "还是", "或者",
-  "而且", "但是", "因为", "所以", "如果", "然后", "一下", "一点", "一些",
-  "让我", "让你", "记住", "记得", "告诉", "知道", "觉得", "认为", "时候", "地方", "方式", "办法",
-  "我", "你", "他", "她", "它", "的", "了", "吗", "呢", "吧", "啊", "呀", "是", "这", "那", "个",
-].sort((a, b) => b.length - a.length);
-
-function contentBigramList(s: string): string[] {
-  let t = s
-    .toLowerCase()
-    .replace(/[\d\s，。：；、！？,.:;!?()（）【】\[\]"'“”‘’\-_/\\|]+/g, "");
-  for (const w of QUERY_STOP_WORDS) t = t.split(w).join("");
-  const out: string[] = [];
-  const seen = new Set<string>();
-  for (let i = 0; i < t.length - 1; i++) {
-    const g = t.slice(i, i + 2);
-    if (!seen.has(g)) {
-      seen.add(g);
-      out.push(g);
-    }
-  }
-  return out;
-}
-
-function contentBigrams(s: string): Set<string> {
-  return new Set(contentBigramList(s));
 }
 
 function similarity(a: string, b: string): number {
@@ -185,64 +136,83 @@ function similarity(a: string, b: string): number {
   return inter / Math.min(A.size, B.size);
 }
 
-function overlap(query: string, entry: string): number {
-  const q = contentBigrams(query);
-  if (q.size === 0) return 0;
-  const e = contentBigrams(entry);
-  let hit = 0;
-  for (const g of q) if (e.has(g)) hit++;
-  return hit / q.size;
-}
-
-/** IDF 加权 + 多片段覆盖：避免只命中一个泛词就注入无关记忆。 */
-function rankByQuery(query: string, entries: string[]): number[] {
-  const qList = contentBigramList(query);
-  if (qList.length === 0 || entries.length === 0) return entries.map(() => 0);
-  const q = new Set(qList);
-  const dfs = new Map<string, number>();
-  for (const entry of entries) {
-    const seen = new Set<string>();
-    for (const g of contentBigrams(entry)) {
-      if (!q.has(g) || seen.has(g)) continue;
-      seen.add(g);
-      dfs.set(g, (dfs.get(g) ?? 0) + 1);
-    }
-  }
-  let total = 0;
-  const weights = new Map<string, number>();
-  for (const g of qList) {
-    const df = dfs.get(g) ?? 0;
-    const w = df > 0 ? 1 / Math.log(1 + df) : 0;
-    weights.set(g, w);
-    total += w;
-  }
-  if (total === 0) return entries.map(() => 0);
-  return entries.map((entry) => {
-    const E = contentBigrams(entry);
-    let hit = 0;
-    let score = 0;
-    let runs = 0;
-    let prev = false;
-    for (const g of qList) {
-      const matched = E.has(g);
-      if (matched) {
-        hit++;
-        score += weights.get(g) ?? 0;
-        if (!prev) runs++;
-      }
-      prev = matched;
-    }
-    const coverage = hit / qList.length;
-    const accepted = coverage >= 0.8 || (runs >= 2 && coverage >= 0.5);
-    return accepted ? score / total : 0;
-  });
-}
-
 /** Notion 是云端共享页面：邮箱、密码、令牌不原样写入。 */
 function scrub(s: string): string {
   return s
     .replace(/[\w.+-]+@[\w-]+\.[\w.]+/g, "[邮箱已隐藏]")
-    .replace(/(密码|password|token|app_password|密钥)\s*[:：=]\s*\S+/gi, "$1：[已隐藏]");
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{10,}/gi, "Bearer [已隐藏]")
+    .replace(/\b(?:ntn_|ghp_|tvly-|sk-)[A-Za-z0-9_-]{10,}\b/g, "[密钥已隐藏]")
+    .replace(/(密码|password|token|app_password|api[_-]?key|secret|密钥)\s*[:：=]\s*[^\s,，。；;、()（）【】\[\]"'“”‘’「」]+/gi, "$1：[已隐藏]");
+}
+
+function localYmd(date = new Date()): string {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, "0");
+  const d = String(date.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+
+function cleanInlineText(s: string, maxLen: number): string {
+  const normalized = scrub(s).replace(/\s+/g, " ").trim();
+  if (!normalized) return "";
+  return normalized.length > maxLen ? `${normalized.slice(0, maxLen)}…` : normalized;
+}
+
+/**
+ * 格式化「依据」溯源字段（始终经 scrub 脱敏）：
+ *  - 实时对话轮（PI_REQUEST_ID 非空）：附 `req:<前8位>` 锚点；新建/link_to 未传 basis 时自动从 PI_REQUEST_TEXT 兜底摘录
+ *  - 非对话/定时任务（PI_REQUEST_ID 为空）：有 basis 且未带 YYYY-MM-DD 前缀时补本地日期
+ */
+export function formatBasis(
+  rawBasis: string | undefined,
+  opts: {
+    allowEnvFallback: boolean;
+    requestId?: string;
+    requestText?: string;
+    now?: Date;
+  },
+): string | undefined {
+  const ymd = localYmd(opts.now);
+  const reqId = (opts.requestId ?? process.env.PI_REQUEST_ID ?? "").trim();
+  const shortReq = reqId ? reqId.slice(0, 8) : "";
+  const cleanBasis = rawBasis ? cleanInlineText(rawBasis, MAX_BASIS_INPUT_LEN) : "";
+
+  if (cleanBasis) {
+    if (DATE_PREFIX_RE.test(cleanBasis)) return cleanBasis;
+    if (shortReq) return `${ymd} 对话（req:${shortReq}）：${cleanBasis}`;
+    return `${ymd} ${cleanBasis}`;
+  }
+
+  if (!opts.allowEnvFallback || !shortReq) return undefined;
+  const reqText = opts.requestText ?? process.env.PI_REQUEST_TEXT ?? "";
+  const snippet = cleanInlineText(reqText, MAX_BASIS_SNIPPET_LEN);
+  return snippet ? `${ymd} 对话（req:${shortReq}）：「${snippet}」` : `${ymd} 对话（req:${shortReq}）`;
+}
+
+/**
+ * 合并「依据」历史：
+ *  - 未提供新 basis 时原样保留旧值（绝不清空）
+ *  - 提供新 basis 时按 `；` 追加、去重、最多保留最近 3 条且总长控制在 300 字内（优先丢最旧）
+ */
+export function mergeBasis(existingBasis: string | undefined, nextBasis: string | undefined): string | undefined {
+  const incoming = nextBasis ? scrub(nextBasis).replace(/\s+/g, " ").trim() : "";
+  if (!incoming) return existingBasis;
+
+  const existingItems = (existingBasis ?? "")
+    .split("；")
+    .map((item) => scrub(item).replace(/\s+/g, " ").trim())
+    .filter(Boolean);
+  const deduped = existingItems.filter((item) => item !== incoming);
+  deduped.push(incoming);
+
+  const kept = deduped.slice(-MAX_BASIS_HISTORY);
+  while (kept.length > 1 && kept.join("；").length > MAX_BASIS_TOTAL_LEN) {
+    kept.shift();
+  }
+  if (kept.length === 1 && kept[0].length > MAX_BASIS_TOTAL_LEN) {
+    kept[0] = `${kept[0].slice(0, MAX_BASIS_TOTAL_LEN - 1)}…`;
+  }
+  return kept.join("；") || undefined;
 }
 
 function plain(rt: unknown): string {
@@ -273,14 +243,17 @@ function dateProp(value: unknown): string | undefined {
 
 function toEntry(page: { id: string; properties?: Record<string, unknown> }): Entry | undefined {
   const props = page.properties ?? {};
-  const body = textProp(props["内容"]) || textProp(props["名称"]);
+  const title = textProp(props["名称"]).trim();
+  const body = textProp(props["内容"]).trim() || title;
   if (!body) return undefined;
-  const kind = (selectProp(props["类型"]) || "memory") as Kind;
+  const rawKind = selectProp(props["类型"]) || "memory";
+  const kind: StoredKind = ALL_KINDS.includes(rawKind as StoredKind) ? (rawKind as StoredKind) : "memory";
   return {
     pageId: page.id,
-    id: textProp(props["ID"]) || page.id,
+    id: textProp(props["ID"]).trim() || page.id,
+    ...(title ? { title } : {}),
     text: body,
-    kind: KINDS.includes(kind) ? kind : "memory",
+    kind,
     status: selectProp(props["状态"]) || "active",
     source: selectProp(props["来源"]),
     scope: selectProp(props["作用域"]),
@@ -411,7 +384,7 @@ async function call<T>(method: string, apiPath: string, body?: unknown): Promise
   throw lastError ?? new Error(`${method} ${apiPath} 被限流`);
 }
 
-async function listActive(kind?: Kind): Promise<Entry[]> {
+async function listActive(kind?: StoredKind): Promise<Entry[]> {
   const out: Entry[] = [];
   let cursor: string | undefined;
   do {
@@ -431,13 +404,19 @@ async function listActive(kind?: Kind): Promise<Entry[]> {
   return out;
 }
 
-function titleOf(text: string): string {
-  const t = scrub(text).replace(/\s+/g, " ").trim();
-  return t.length > 34 ? t.slice(0, 34) + "…" : t;
+export function titleOf(rawText: string, explicitTitle?: string): string {
+  const custom = explicitTitle ? scrub(explicitTitle).replace(/\s+/g, " ").trim() : "";
+  if (custom) {
+    return custom.length > MAX_TITLE_LEN ? `${custom.slice(0, MAX_TITLE_LEN)}…` : custom;
+  }
+  const clean = scrub(rawText).replace(/\s+/g, " ").trim();
+  const firstClause = /^([^。！？；\n]{6,24})[。！？；\n]/.exec(clean)?.[1]?.trim();
+  if (firstClause) return firstClause;
+  return clean.length > 24 ? `${clean.slice(0, 24)}…` : clean;
 }
 
-function scopeOf(source: string, kind: Kind): string {
-  if (kind === "profile") return "system";
+function scopeOf(source: string, kind: WritableKind): string {
+  if (kind === "project") return "project";
   if (/Refined-X|博客|站点|Cloudflare|wrangler|og-default/i.test(source)) return "project";
   if (/企鹅主任|napcatqq|QQ ?bot|QQbot|娱乐模式|replyFrequency/i.test(source)) return "project";
   if (/kimi|agent_dispatch|委派|coding agent|\bCA\b/.test(source)) return "project";
@@ -447,12 +426,12 @@ function scopeOf(source: string, kind: Kind): string {
 }
 
 function props(
-  entry: { text: string; id: string; t?: string; basis?: string; keywords?: string },
-  kind: Kind,
+  entry: { text: string; title?: string; id: string; t?: string; basis?: string; keywords?: string },
+  kind: WritableKind,
   scope: string,
 ): Record<string, unknown> {
   return {
-    名称: { title: [{ type: "text", text: { content: titleOf(entry.text) } }] },
+    名称: { title: [{ type: "text", text: { content: titleOf(entry.text, entry.title) } }] },
     内容: { rich_text: [{ type: "text", text: { content: entry.text } }] },
     ID: { rich_text: [{ type: "text", text: { content: entry.id } }] },
     类型: { select: { name: kind } },
@@ -471,7 +450,7 @@ function props(
 
 function bodyBlocks(
   entry: { text: string; id: string; t?: string; basis?: string },
-  kind: Kind,
+  kind: WritableKind,
 ): Array<Record<string, unknown>> {
   const line = (content: string) => ({
     object: "block",
@@ -492,18 +471,29 @@ async function rewriteBody(pageId: string, blocks: Array<Record<string, unknown>
   await call("PATCH", `/blocks/${pageId}/children`, { children: blocks });
 }
 
-async function createEntry(text: string, kind: Kind, basis?: string, keywords?: string): Promise<string> {
+async function createEntry(
+  rawText: string,
+  kind: WritableKind,
+  opts: { title?: string; basis?: string; keywords?: string } = {},
+): Promise<string> {
   const id = newId();
   const now = new Date().toISOString();
-  const scope = scopeOf(text, kind);
+  const scope = scopeOf(rawText, kind);
   await call("POST", "/pages", {
     parent: { database_id: DATABASE_ID },
     properties: props(
-      { text, id, t: now, ...(basis ? { basis } : {}), ...(keywords ? { keywords } : {}) },
+      {
+        text: rawText,
+        ...(opts.title ? { title: opts.title } : {}),
+        id,
+        t: now,
+        ...(opts.basis ? { basis: opts.basis } : {}),
+        ...(opts.keywords ? { keywords: opts.keywords } : {}),
+      },
       kind,
       scope,
     ),
-    children: bodyBlocks({ text, id, t: now, ...(basis ? { basis } : {}) }, kind),
+    children: bodyBlocks({ text: rawText, id, t: now, ...(opts.basis ? { basis: opts.basis } : {}) }, kind),
   });
   return id;
 }
@@ -517,6 +507,18 @@ function crossTypeHint(target: Entry, score: number): string {
     `1) 同一件事，只是类型判断不同 → merge_with:"${target.id}"（合并/改类型）`,
     `2) 事实与原则/依据的关系 → link_to:"${target.id}"（新建并关联）`,
     "3) 确实是新增信息 → force_new:true",
+  ].join("\n");
+}
+
+function checkProjectCap(entries: Entry[], kind: WritableKind, excludePageId?: string): string | undefined {
+  if (kind !== "project") return undefined;
+  const projects = entries.filter((e) => e.kind === "project" && e.pageId !== excludePageId);
+  if (projects.length < MAX_PROJECT_ENTRIES) return undefined;
+  const list = projects.map((e) => `- ${e.id} | ${e.title || titleOf(e.text)}`).join("\n");
+  return [
+    `project 分类已达上限（当前 ${projects.length}/${MAX_PROJECT_ENTRIES} 条），禁止直接新建。`,
+    "请先用 merge_with 合并到现有项目条目，或用 forget 归档过时/已结束项目：",
+    list,
   ].join("\n");
 }
 
@@ -548,7 +550,7 @@ function readJsonl(file: string): Array<Record<string, unknown>> {
 }
 
 /** 本地只读归档：2026-10-22 前的长期记忆，默认不读。 */
-function readArchive(query: string, kind?: Kind): Entry[] {
+function readArchive(query: string, kind?: StoredKind): Entry[] {
   const userId = currentUser();
   const main = readJsonl(archiveFile(userId)) as unknown as LocalEntry[];
   const tasteFile = path.join(MEM_DIR, "taste.jsonl");
@@ -561,7 +563,7 @@ function readArchive(query: string, kind?: Kind): Entry[] {
     pageId: "",
     id: e.id,
     text: e.text,
-    kind: (tasteIds.has(e.id) ? "taste" : "memory") as Kind,
+    kind: (tasteIds.has(e.id) ? "taste" : "memory") as StoredKind,
     status: "archive",
     source: "本地归档",
     scope: "",
@@ -569,14 +571,16 @@ function readArchive(query: string, kind?: Kind): Entry[] {
   }));
   const filtered = entries.filter((e) => !kind || e.kind === kind);
   if (!query) return filtered;
-  const exact = query.length >= 2 ? filtered.filter((e) => e.text.includes(query)) : [];
+  const qLower = query.toLowerCase();
+  const exact = qLower.length >= 2 ? filtered.filter((e) => e.text.toLowerCase().includes(qLower)) : [];
   if (exact.length > 0) return exact.sort((a, b) => (b.date ?? "").localeCompare(a.date ?? ""));
   const scores = rankByQuery(query, filtered.map((e) => e.text));
   const top = scores.length ? Math.max(...scores) : 0;
-  if (top < 0.25) return [];
+  if (top <= 0) return [];
+  const cutoff = Math.max(RECALL_MIN_SCORE, top * RECALL_TOP_RATIO);
   return filtered
     .map((e, i) => ({ e, s: scores[i] ?? 0 }))
-    .filter((x) => x.s >= Math.max(0.25, top * 0.3))
+    .filter((x) => x.s >= cutoff)
     .sort((a, b) => b.s - a.s)
     .slice(0, 20)
     .map((x) => x.e);
@@ -586,238 +590,66 @@ function formatEntries(entries: Entry[], total: number, label: string, query: st
   if (entries.length === 0) {
     return `${label}里没有找到${query ? `含「${query}」的` : ""}条目（共 ${total} 条 ${totalLabel}）。`;
   }
-  const lines = entries.slice(0, MAX_LIST_LINES).map(
-    (e) => `- [${e.kind}] ${e.id} | ${e.text}${e.basis ? `（依据：${e.basis}）` : ""}${e.date ? `（${e.date.slice(0, 10)}）` : ""}`,
-  );
+  const lines = entries.slice(0, MAX_LIST_LINES).map((e) => {
+    const titlePart = e.title && !e.text.startsWith(e.title) ? `【${e.title}】` : "";
+    return `- [${e.kind}] ${e.id} | ${titlePart}${e.text}${e.basis ? `（依据：${e.basis}）` : ""}${e.date ? `（${e.date.slice(0, 10)}）` : ""}`;
+  });
   const more = entries.length > MAX_LIST_LINES ? `\n（只列前 ${MAX_LIST_LINES} 条，共 ${entries.length} 条命中）` : "";
   return `${label}（共 ${total} 条 ${totalLabel}；命中 ${entries.length} 条）：\n${lines.join("\n")}${more}`;
 }
 
-/** 页面正文最多带多少字（目录短 id → recall 时用，避免把整页塞进上下文） */
+/** 页面正文最多带多少字（按 ID 或少量命中召回原文时使用，避免把整页塞进上下文） */
 const MAX_BODY_CHARS = 1500;
 /** query 命中的条目不超过这个数才附页面正文 */
 const MAX_BODY_ENTRIES = 3;
+const UUID_RE = /^[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}$/i;
 
 /** 与 src/notion-memory.ts 的 shortPageId 一致：去连字符后末 6 位小写。 */
-function shortIdOf(pageId: string): string {
-  const hex = String(pageId ?? "").replace(/-/g, "").toLowerCase();
+function shortPageId(pageId: string): string {
+  const hex = String(pageId ?? "").replace(/-/g, "").trim().toLowerCase();
   return hex.length >= 6 ? hex.slice(-6) : "";
 }
 
-/** 目录行末尾的短 id（可带 #）或完整 pageId → 命中的条目；不区分大小写。 */
-function findById(entries: Entry[], raw: string): Entry | undefined {
-  const cleaned = normalizeId(raw);
-  if (cleaned.length < 6) return undefined;
-  return entries.find((e) => String(e.pageId ?? "").replace(/-/g, "").toLowerCase().endsWith(cleaned));
+/** 与 src/notion-memory.ts 的 shortEntryId 一致：非 UUID 且 ≤16 位时返回紧凑条目 ID，否则回退页面短 ID。 */
+function shortEntryId(entry: Pick<Entry, "id" | "pageId">): string {
+  const id = String(entry.id ?? "").trim();
+  if (id && !UUID_RE.test(id) && id.length <= 16) return id;
+  return shortPageId(entry.pageId) || id;
 }
 
-function normalizeId(raw: string): string {
-  return raw.replace(/^#/, "").replace(/\s+/g, "").replace(/-/g, "").toLowerCase();
-}
-
-/**
- * 「记忆目录」索引表的 data source id（与 src/notion-memory.ts 的 DEFAULT_INDEX_DATA_SOURCE_ID 一致）。
- * 目录行本身不是记忆条目：按目录短 id 取原文时要单独查这张表，所以这里保留一份默认值。
- */
-const INDEX_DATA_SOURCE_ID = (process.env.NOTION_INDEX_DS ?? "").trim() || "413b4619-9bae-80ee-bde0-000bb0ba7fb0";
-
-interface IndexRow {
-  pageId: string;
-  /** 这一行实际的标题列名：「名称」或旧内联表的「清单」 */
-  titleProp: string;
-  title: string;
-  group: string;
-  content: string;
-  keywords: string;
-}
-
-/** 索引表的一行：标题列「名称」优先，回退旧内联表的「清单」。 */
-function toIndexRow(row: { id: string; properties?: Record<string, unknown> }): IndexRow | undefined {
-  const props = row.properties ?? {};
-  const titleProp = INDEX_TITLE_PROPS.find((name) => props[name] !== undefined) ?? INDEX_TITLE_PROPS[0];
-  const title = INDEX_TITLE_PROPS.map((name) => textProp(props[name]).trim()).find(Boolean) ?? "";
-  const content = textProp(props[INDEX_CONTENT_PROP]).trim();
-  if (!title && !content) return undefined;
-  return {
-    pageId: row.id,
-    titleProp,
-    title,
-    group: selectProp(props[INDEX_GROUP_PROP]).trim(),
-    content,
-    keywords: textProp(props[INDEX_KEYWORDS_PROP]).trim(),
-  };
-}
-
-/** 按短 id / 完整 pageId 在记忆目录里找一行；查不到返回 undefined，不抛错。 */
-async function findIndexRowById(raw: string): Promise<IndexRow | undefined> {
-  const cleaned = normalizeId(raw);
-  if (cleaned.length < 6) return undefined;
-  let cursor: string | undefined;
-  try {
-    do {
-      const page = await call<{ results?: Array<{ id: string; properties?: Record<string, unknown> }>; has_more?: boolean; next_cursor?: string }>(
-        "POST",
-        `/data_sources/${INDEX_DATA_SOURCE_ID}/query`,
-        { page_size: 100, ...(cursor ? { start_cursor: cursor } : {}) },
-      );
-      for (const row of page.results ?? []) {
-        if (!String(row.id ?? "").replace(/-/g, "").toLowerCase().endsWith(cleaned)) continue;
-        const found = toIndexRow(row);
-        if (found) return found;
-      }
-      cursor = page.has_more ? page.next_cursor : undefined;
-    } while (cursor);
-  } catch {
-    return undefined;
-  }
-  return undefined;
-}
-
-/** 某一分类的 active 条数与关键词（关键词已去重、按出现顺序、用「｜」连接）。 */
-export interface KindSummary {
-  kind: Kind;
-  count: number;
-  keywords: string;
+function normalizeIdToken(raw: string): string {
+  return raw.trim().replace(/^#/, "").replace(/\s+/g, "").toLowerCase();
 }
 
 /**
- * 统计各分类 active 条数与关键词。
- * 关键词：把所有 active 条目的 Keywords 按「｜/,/，/、」拆开、去重，按条数与出现顺序拼回去。
- * 条数为 0 的分类不进结果：调用方据此跳过，不把行清空。
+ * 按 ID 匹配条目（对齐 src/notion-memory.ts 的 findEntriesById）：
+ *  1) 精确匹配 entry.id（忽略大小写与前导 #）
+ *  2) entry.id 前缀匹配（≥4 位，如 #mv511m 或 mv511m）
+ *  3) 完整 pageId（忽略连字符与大小写）或 pageId 末 6+ 位短后缀
  */
-export function summarizeByKind(entries: Entry[]): KindSummary[] {
-  const buckets = new Map<Kind, Entry[]>();
-  for (const kind of KINDS) buckets.set(kind, []);
-  for (const entry of entries) {
-    if (entry.status === "archived") continue;
-    buckets.get(entry.kind)?.push(entry);
+export function findEntriesById(entries: Entry[], raw: string): Entry[] {
+  const token = normalizeIdToken(raw);
+  if (!token) return [];
+  const exact = entries.filter((entry) => entry.id.trim().toLowerCase() === token);
+  if (exact.length > 0) return exact;
+  if (token.length >= 4) {
+    const prefix = entries.filter((entry) => entry.id.trim().toLowerCase().startsWith(token));
+    if (prefix.length > 0) return prefix;
   }
-  const out: KindSummary[] = [];
-  for (const kind of KINDS) {
-    const list = buckets.get(kind) ?? [];
-    if (list.length === 0) continue;
-    const seen = new Set<string>();
-    const words: string[] = [];
-    for (const entry of list) {
-      for (const raw of (entry.keywords ?? "").split(/[｜,，、]/)) {
-        const word = raw.trim();
-        if (!word || seen.has(word)) continue;
-        seen.add(word);
-        words.push(word);
-      }
-    }
-    out.push({ kind, count: list.length, keywords: words.join(KEYWORD_SEPARATOR) });
+  const hex = token.replace(/-/g, "");
+  if (hex.length >= 6) {
+    const byPage = entries.filter((entry) => {
+      const normalizedPage = String(entry.pageId ?? "").replace(/-/g, "").toLowerCase();
+      return normalizedPage === hex || normalizedPage.endsWith(hex);
+    });
+    if (byPage.length > 0) return byPage;
   }
-  return out;
+  return [];
 }
 
-/**
- * 行内已有的说法：`memory 20 · 事实与配置` → `事实与配置`。
- * 取不到（没有 `·`、或 `·` 后只是数字）就用内置的中文说法，绝不把标题改成没有说法的样子。
- */
-function labelOf(title: string, kind: Kind): string {
-  const tail = /·\s*(.+)$/.exec(title)?.[1]?.trim() ?? "";
-  if (tail && !/^\d+$/.test(tail)) return tail;
-  return KIND_LABELS[kind];
-}
-
-export interface IndexRowText {
-  title: string;
-  content: string;
-  keywords: string;
-}
-
-/**
- * 按分类重算目录行文本（与索引表现有格式一致）：
- *   名称：`memory 21 · 事实与配置`（`·` 后的说法沿用行内现有说法）
- *   内容：`21 条事实与配置，逐条见页面正文`（只换开头的条数，该列自己的说法/说明原样保留）
- *   关键词：`coding｜委派｜…`
- */
-export function buildIndexRowText(
-  kind: Kind,
-  summary: { count: number; keywords: string },
-  current: { title: string; content: string },
-): IndexRowText {
-  const label = labelOf(current.title, kind);
-  const counted = /^(\d+)\s*条([^，,]*)([，,][\s\S]*)?$/.exec(current.content);
-  let content: string;
-  if (counted) content = `${summary.count} 条${counted[2]}${counted[3] ?? ""}`;
-  else content = current.content.trim() || `${summary.count} 条${label}`;
-  return {
-    title: `${kind} ${summary.count} · ${label}`,
-    content,
-    keywords: summary.keywords,
-  };
-}
-
-/** 按「分组」属性精确匹配索引表里的行（返回全部匹配，让调用方判断是否唯一）。 */
-async function findIndexRowsByGroup(group: string): Promise<IndexRow[]> {
-  const out: IndexRow[] = [];
-  let cursor: string | undefined;
-  do {
-    const page = await call<{ results?: Array<{ id: string; properties?: Record<string, unknown> }>; has_more?: boolean; next_cursor?: string }>(
-      "POST",
-      `/data_sources/${INDEX_DATA_SOURCE_ID}/query`,
-      { page_size: 100, ...(cursor ? { start_cursor: cursor } : {}) },
-    );
-    for (const row of page.results ?? []) {
-      const parsed = toIndexRow(row);
-      if (parsed && parsed.group === group) out.push(parsed);
-    }
-    cursor = page.has_more ? page.next_cursor : undefined;
-  } while (cursor);
-  return out;
-}
-
-/**
- * 把「记忆目录」里该分类那一行重算成真实条数/关键词，变了才 PATCH。
- *
- * 定位只认「分组」精确匹配且恰好一行；匹配不到（或多行）只 log，绝不新建行、绝不改别的行。
- * 0 条的分类跳过不写（不把行清空）；文本没变就不 PATCH（幂等）。
- */
-export async function syncIndexRow(kind: Kind): Promise<"skipped" | "unchanged" | "patched"> {
-  const summary = summarizeByKind(await listActive()).find((item) => item.kind === kind);
-  if (!summary) {
-    logLine(`记忆目录行同步跳过：${kind} 当前 0 条 active（不清空行）`);
-    return "skipped";
-  }
-  const rows = await findIndexRowsByGroup(kind);
-  if (rows.length !== 1) {
-    logLine(`记忆目录行同步跳过：按「${INDEX_GROUP_PROP}」精确匹配 ${kind} 得到 ${rows.length} 行（要求恰好 1 行），不新建也不改别的行`);
-    return "skipped";
-  }
-  const row = rows[0];
-  const next = buildIndexRowText(kind, summary, row);
-  if (next.title === row.title && next.content === row.content && next.keywords === row.keywords) {
-    logLine(`记忆目录行同步：${kind} 未变化（${summary.count} 条），不写入`);
-    return "unchanged";
-  }
-  // 原值先落日志：要回滚就把这三段贴回索引表那一行。
-  logLine(
-    `记忆目录行同步：${kind} 即将更新 pageId=${row.pageId}（原值，回滚用）` +
-      `${row.titleProp}=「${row.title}」${INDEX_CONTENT_PROP}=「${row.content}」${INDEX_KEYWORDS_PROP}=「${row.keywords}」`,
-  );
-  await call("PATCH", `/pages/${row.pageId}`, {
-    properties: {
-      [row.titleProp]: { title: [{ type: "text", text: { content: next.title } }] },
-      [INDEX_CONTENT_PROP]: { rich_text: [{ type: "text", text: { content: next.content } }] },
-      [INDEX_KEYWORDS_PROP]: { rich_text: [{ type: "text", text: { content: next.keywords } }] },
-    },
-  });
-  logLine(
-    `记忆目录行同步：${kind} 已更新（${summary.count} 条）${row.titleProp}=「${next.title}」` +
-      `${INDEX_CONTENT_PROP}=「${next.content}」${INDEX_KEYWORDS_PROP}=「${next.keywords}」`,
-  );
-  // 主进程缓存里还是旧目录：touch 一下让它下一轮重拉。
-  touchDirtyFile(INDEX_DIRTY_FILE);
-  return "patched";
-}
-
-/** remember / forget 成功后调用：不阻塞返回，失败只 log，不影响记忆写入本身。 */
-function scheduleIndexSync(kind: Kind): void {
-  void syncIndexRow(kind).catch((error) => {
-    logLine(`记忆目录行同步失败（${describeError(error)}；记忆本身已写入）`);
-  });
+function formatAmbiguousId(raw: string, matches: Entry[]): string {
+  const lines = matches.slice(0, 10).map((e) => `- [${e.kind}] ${e.id} | ${e.title || titleOf(e.text)}`);
+  return `ID 前缀「${raw}」匹配到 ${matches.length} 条记忆，请使用完整条目 ID：\n${lines.join("\n")}`;
 }
 
 /** 读页面正文（GET /blocks/{pageId}/children）：按块顺序取 rich_text plain_text，块间换行。 */
@@ -849,30 +681,62 @@ async function bodySection(pageId: string): Promise<string> {
   }
 }
 
+async function formatRecallWithBodies(
+  hits: Entry[],
+  total: number,
+  label: string,
+  query: string,
+): Promise<string> {
+  const head = formatEntries(hits, total, label, query);
+  if (hits.length === 0 || hits.length > MAX_BODY_ENTRIES) return head;
+  const bodies: string[] = [];
+  for (const entry of hits) {
+    const shortId = shortEntryId(entry);
+    const pageShort = shortPageId(entry.pageId);
+    const tag = pageShort && pageShort !== shortId ? `#${shortId} · #${pageShort}` : `#${shortId}`;
+    bodies.push(`— ${entry.id}（${tag} · ${entry.pageId}）\n${await bodySection(entry.pageId)}`);
+  }
+  return `${head}\n\n${bodies.join("\n\n")}`;
+}
+
 const SCHEMA_REMEMBER = {
   type: "object",
   properties: {
-    text: { type: "string", description: "要长期记住的事实（一句话，不超过 400 字）" },
+    text: {
+      type: "string",
+      description: "长期记忆的正文内容（最多 400 字；kind=project 最多 200 字，只留稳定约定与现状）",
+    },
+    title: {
+      type: "string",
+      description: "可选：10-20 字简洁中文标题/主题摘要（写入 Notion「名称」列，用于自动生成的 [记忆目录]；省略时自动从 text 截取）",
+    },
     kind: {
       type: "string",
-      enum: KINDS,
-      description: "类型：memory=事实/安排（默认）；taste=稳定偏好/审美/价值观；project=项目状态；profile=每轮必带的架构规则（少用）；context=短期上下文",
+      enum: WRITABLE_KINDS,
+      description:
+        "类型（仅 3 类）：memory=长期事实与配置（默认），taste=回答/做事偏好（一句话原则），project=项目约定与状态（上限 10 条、单条 ≤200 字）。profile 与 context 已退役不可写，临时/一次性事项不入长期记忆。",
     },
     merge_with: {
       type: "string",
-      description: "跨类型相似且其实是同一件事时：合并到已有条目的 id 或 page id，更新该条目的类型和内容",
+      description:
+        "要合并更新的现有条目 ID、短 ID（如 #mv511m）或页面 ID。新建前先核对 [记忆目录]，同主题（含缩写差异如 cf/Cloudflare、ca/pa）优先用 merge_with 合并，避免拆成重复条目。",
     },
     link_to: {
       type: "string",
-      description: "跨类型相关但不重复时：新建本条目并关联到目标条目的 id 或 page id，写入 依据 字段",
+      description: "新条目要关联的现有条目 ID、短 ID 或页面 ID",
     },
     force_new: {
       type: "boolean",
-      description: "确定是新增信息时跳过跨类型相似检查；不要用它绕过真正的重复",
+      description: "确认是独立条目时，跳过跨类型相似提示",
     },
     keywords: {
       type: "string",
-      description: "可选：2-5 个检索关键词，逗号分隔（项目名、主题、同义说法）。taste/project 条目建议填；不写进原则正文",
+      description: "可选检索词，逗号分隔（建议 2-5 个，含常见缩写与全称，如 cf,Cloudflare）",
+    },
+    basis: {
+      type: "string",
+      description:
+        "可选依据/来源（建议 ≤100 字，如用户原话摘录或核验过的文件名，写入 Notion「依据」列便于溯源；实时对话新建未传时自动按本轮请求摘要补齐，merge_with 未传时保留原依据）",
     },
   },
   required: ["text"],
@@ -883,15 +747,14 @@ const SCHEMA_RECALL = {
   properties: {
     id: {
       type: "string",
-      description:
-        "可选：记忆目录行末尾的短 id（如 #3fa1b2）或完整 pageId；给了就直接取回那一条的属性和页面正文，优先于 query",
+      description: "Memory 条目 ID、短 ID 前缀（如 #mv511m 或 mv511m）或 Notion 页面 ID（含末 6 位短 ID）",
     },
-    query: { type: "string", description: "可选：检索关键词，不填则列出全部" },
-    kind: { type: "string", enum: KINDS, description: "可选：只查某一类" },
+    query: { type: "string", description: "检索关键词（支持多词检索，如「cf 博客」或「kimi 委派」）" },
+    kind: { type: "string", enum: ALL_KINDS, description: "可选：只查某一类（含历史 profile/context 兼容读取）" },
     source: {
       type: "string",
       enum: ["notion", "archive"],
-      description: "默认 notion；只有 Notion 找不到且用户问 2026-10-22 前旧事时，才用 archive 读本地只读归档",
+      description: "notion 为当前库（默认），archive 为 2026-10-22 前的只读归档",
     },
   },
   required: [],
@@ -900,7 +763,7 @@ const SCHEMA_RECALL = {
 const SCHEMA_FORGET = {
   type: "object",
   properties: {
-    target: { type: "string", description: "要归档的记忆 id、页面 id 或文本片段" },
+    target: { type: "string", description: "要归档的记忆 ID、短 ID（如 #mv511m）、页面 ID 或文本片段" },
     reason: { type: "string", description: "可选：归档原因（会写进页面正文）" },
   },
   required: ["target"],
@@ -910,19 +773,9 @@ export default function memoryToolsExtension(pi: ExtensionAPI) {
   pi.registerTool({
     name: "remember",
     label: "Remember",
-    description: "把一条事实/偏好写入 Notion 长期记忆库；会跨类型查重，避免 memory 与 taste 各存一份。",
-    promptSnippet: "remember: persist a fact to Notion memory",
-    promptGuidelines: [
-      "当胡同学说\"记住…\"\"以后记得…\"\"别忘了…\"\"帮我留个心眼\"时调用；写入后简短确认已记住。",
-      "Notion 是唯一 active 记忆源；本地 memory/long-term 已冻结，绝不要写本地 JSONL。",
-      "只记明确要求记的、或明显长期有效的事实（身份、偏好、长期安排）。不要记普通闲聊、一次性问题、临时信息。",
-      "kind 默认 memory；稳定的偏好/审美/价值观用 taste；项目状态用 project；需要每轮在场的架构规则用 profile（少用）。",
-      "taste 写判断标准/偏好本身，不要把 memory 事实原句再存一遍；一条内容能被 memory 完全推出时，不单独建 taste。",
-      "taste/project 条目尽量给 keywords（2-5 个检索词，逗号分隔：项目名、主题、同义说法），用于找回；不要把它写进原则正文。",
-      "remember 会先查全部 active 条目：同类型高度相似自动更新；跨类型高度相似会返回候选，不要直接重复新建。",
-      "跨类型候选：同一件事只是类型判断不同 → merge_with 合并/改类型；事实与原则/依据的关系 → link_to 新建并关联；确实新增 → force_new。",
-      "敏感凭据（密码、token、完整邮箱）不要写入长期记忆；会被打码。",
-    ],
+    description:
+      "写入或更新一条 Notion 长期记忆。写入前先检查本轮 [记忆目录]，同主题条目（含缩写/别名如 cf 与 Cloudflare、ca 与 pa）务必用 merge_with 合并更新，不要重复新建；建议提供 10-20 字简洁 title 和简短 basis（来源/原话摘录，≤100 字，便于溯源）。仅 3 类：memory=事实配置，taste=偏好原则，project=项目约定（上限 10 条、单条 ≤200 字）；profile 与 context 已退役不可写，临时/一次性事项不入长期记忆。不存一次性链接清单、单次 PR/排错日志、一次性外部事务、SYSTEM.md 已有规则、代码做不到的能力或未采纳的外部观点。",
+    promptSnippet: "remember: persist or merge an entry in Notion memory (3 kinds: memory/taste/project; check [记忆目录] first, merge_with same-topic entries, pass 10-20 char title and concise basis)",
     parameters: SCHEMA_REMEMBER,
     async execute(_id, params) {
       const problem = configured();
@@ -930,27 +783,57 @@ export default function memoryToolsExtension(pi: ExtensionAPI) {
       const raw = scrub(String(params.text ?? "").trim());
       if (!raw) return text("要记住的内容为空。");
       if (raw.length > MAX_TEXT_LEN) return text(`内容太长（${raw.length} 字），请压缩到 ${MAX_TEXT_LEN} 字以内。`);
-      const kind = KINDS.includes(params.kind as Kind) ? (params.kind as Kind) : "memory";
-      const now = new Date().toISOString();
-      const entries = await listActive();
-      const findTarget = (target: string) =>
-        entries.find(
-          (e) => e.id === target || e.pageId === target || e.pageId.replace(/-/g, "") === target,
+
+      const rawKind = params.kind === undefined ? undefined : String(params.kind).trim();
+      if (rawKind === "profile") {
+        return text(
+          "profile 类型已退役，不再允许写入。常驻系统规则请写在 SYSTEM.md；偏好请用 taste，事实请用 memory，项目请用 project。",
         );
+      }
+      if (rawKind === "context") {
+        return text(
+          "context 类型已退役，不再允许写入。临时或一次性事项不要存入长期记忆；长期偏好请用 taste，长期事实请用 memory，稳定项目约定请用 project。",
+        );
+      }
+      if (rawKind && !WRITABLE_KINDS.includes(rawKind as WritableKind)) {
+        return text(`不支持的记忆类型「${rawKind}」，只允许：${WRITABLE_KINDS.join(" / ")}。`);
+      }
+
+      const explicitTitle = String(params.title ?? "").trim() || undefined;
+      const rawBasis = params.basis === undefined ? undefined : String(params.basis).trim() || undefined;
       const mergeWith = String(params.merge_with ?? "").trim();
       const linkTo = String(params.link_to ?? "").trim();
       const keywords = String(params.keywords ?? "").trim();
+      const now = new Date().toISOString();
+      const entries = await listActive();
 
       if (mergeWith) {
-        const target = findTarget(mergeWith);
-        if (!target) return text(`没有找到要合并的条目：${mergeWith}`);
-        const scope = kind === "profile" ? "system" : target.scope || scopeOf(raw, kind);
-        const basis = target.basis;
+        const matches = findEntriesById(entries, mergeWith);
+        if (matches.length === 0) return text(`没有找到要合并的条目：${mergeWith}`);
+        if (matches.length > 1) return text(formatAmbiguousId(mergeWith, matches));
+        const target = matches[0];
+        const kind: WritableKind = rawKind
+          ? (rawKind as WritableKind)
+          : WRITABLE_KINDS.includes(target.kind as WritableKind)
+            ? (target.kind as WritableKind)
+            : "memory";
+        if (kind === "project" && raw.length > MAX_PROJECT_TEXT_LEN) {
+          return text(`project 条目太长（${raw.length} 字），请精简到 ${MAX_PROJECT_TEXT_LEN} 字以内（只保留稳定项目约定与现状）。`);
+        }
+        const capErr = checkProjectCap(entries, kind, target.pageId);
+        if (capErr) return text(capErr);
+        const scope =
+          target.kind === "profile" || target.kind === "context"
+            ? scopeOf(raw, kind)
+            : target.scope || scopeOf(raw, kind);
+        const basis = mergeBasis(target.basis, formatBasis(rawBasis, { allowEnvFallback: false }));
         const mergedKeywords = keywords || target.keywords;
+        const nextTitle = titleOf(raw, explicitTitle);
         await call("PATCH", `/pages/${target.pageId}`, {
           properties: props(
             {
               text: raw,
+              title: nextTitle,
               id: target.id,
               t: now,
               ...(basis ? { basis } : {}),
@@ -965,18 +848,32 @@ export default function memoryToolsExtension(pi: ExtensionAPI) {
           bodyBlocks({ text: raw, id: target.id, t: now, ...(basis ? { basis } : {}) }, kind),
         );
         markCacheDirty();
-        scheduleIndexSync(kind);
-        return text(`已合并到原有条目（${kind}，id=${target.id}）：\n旧：${target.text}\n新：${raw}`);
+        return text(`已合并到原有条目（${kind}，id=${target.id}，标题「${nextTitle}」）：\n旧：${target.text}\n新：${raw}`);
+      }
+
+      const kind: WritableKind = (rawKind as WritableKind) || "memory";
+      if (kind === "project" && raw.length > MAX_PROJECT_TEXT_LEN) {
+        return text(`project 条目太长（${raw.length} 字），请精简到 ${MAX_PROJECT_TEXT_LEN} 字以内（只保留稳定项目约定与现状）。`);
       }
 
       if (linkTo) {
-        const target = findTarget(linkTo);
-        if (!target) return text(`没有找到要关联的条目：${linkTo}`);
-        const basis = target.id || target.pageId;
-        const id = await createEntry(raw, kind, basis, keywords || undefined);
+        const matches = findEntriesById(entries, linkTo);
+        if (matches.length === 0) return text(`没有找到要关联的条目：${linkTo}`);
+        if (matches.length > 1) return text(formatAmbiguousId(linkTo, matches));
+        const target = matches[0];
+        const capErr = checkProjectCap(entries, kind);
+        if (capErr) return text(capErr);
+        const targetRef = target.id || target.pageId;
+        const formattedBasis = formatBasis(rawBasis, { allowEnvFallback: true });
+        const basis = formattedBasis
+          ? formattedBasis.includes(`关联:${targetRef}`)
+            ? formattedBasis
+            : `${formattedBasis}（关联:${targetRef}）`
+          : `关联:${targetRef}`;
+        const nextTitle = titleOf(raw, explicitTitle);
+        const id = await createEntry(raw, kind, { title: nextTitle, basis, keywords: keywords || undefined });
         markCacheDirty();
-        scheduleIndexSync(kind);
-        return text(`已新建并关联（${kind}，id=${id}）→ [${target.kind}] ${basis}：${raw}`);
+        return text(`已新建并关联（${kind}，id=${id}，标题「${nextTitle}」）→ [${target.kind}] ${targetRef}：${raw}`);
       }
 
       if (!params.force_new) {
@@ -989,12 +886,14 @@ export default function memoryToolsExtension(pi: ExtensionAPI) {
         if (best && best.s >= SIMILAR_THRESHOLD) {
           if (best.e.kind === kind) {
             const scope = best.e.scope || scopeOf(raw, kind);
-            const basis = best.e.basis;
+            const basis = mergeBasis(best.e.basis, formatBasis(rawBasis, { allowEnvFallback: false }));
             const mergedKeywords = keywords || best.e.keywords;
+            const nextTitle = titleOf(raw, explicitTitle);
             await call("PATCH", `/pages/${best.e.pageId}`, {
               properties: props(
                 {
                   text: raw,
+                  title: nextTitle,
                   id: best.e.id,
                   t: now,
                   ...(basis ? { basis } : {}),
@@ -1009,36 +908,37 @@ export default function memoryToolsExtension(pi: ExtensionAPI) {
               bodyBlocks({ text: raw, id: best.e.id, t: now, ...(basis ? { basis } : {}) }, kind),
             );
             markCacheDirty();
-            scheduleIndexSync(kind);
-            return text(`已更新原有 Notion 记忆条目（${kind}，id=${best.e.id}）：\n旧：${best.e.text}\n新：${raw}`);
+            return text(`已更新原有 Notion 记忆条目（${kind}，id=${best.e.id}，标题「${nextTitle}」）：\n旧：${best.e.text}\n新：${raw}`);
           }
           return text(crossTypeHint(best.e, best.s));
         }
       }
 
-      const id = await createEntry(raw, kind, undefined, keywords || undefined);
+      const capErr = checkProjectCap(entries, kind);
+      if (capErr) return text(capErr);
+      const nextTitle = titleOf(raw, explicitTitle);
+      const basis = formatBasis(rawBasis, { allowEnvFallback: true });
+      const id = await createEntry(raw, kind, {
+        title: nextTitle,
+        ...(basis ? { basis } : {}),
+        keywords: keywords || undefined,
+      });
       markCacheDirty();
-      scheduleIndexSync(kind);
-      return text(`已写入 Notion（${kind}，id=${id}）：${raw}`);
+      return text(`已写入 Notion（${kind}，id=${id}，标题「${nextTitle}」）：${raw}`);
     },
   });
 
   pi.registerTool({
     name: "recall",
     label: "Recall",
-    description: "查询 Notion 长期记忆库（默认列出全部，可按关键词/类型检索，也可按目录行末尾的短 id 精确取回并带页面正文）；必要时可读本地只读归档。",
-    promptSnippet: "recall: search Notion long-term memory",
-    promptGuidelines: [
-      "胡同学问\"你记得我什么\"\"我让你记过什么\"时调用；需要确认某个久远事实时也可以主动查。",
-      "注入到对话里的记忆目录每行末尾有 #短id；要某一条的原文时，用 id:\"#xxxxxx\" 精确取回（比 query 更准，会附页面正文）。",
-      "默认查 Notion；注入到对话里的只是相关的一部分，怀疑有没显示的条目时先用它检索，不要直接说\"不记得\"。",
-      "只有 Notion 里找不到、且胡同学问的是 2026-10-22 之前的旧事时，才传 source=archive 查本地归档。",
-    ],
+    description:
+      "按条目 ID（支持完整 ID、#短ID 前缀或页面短 ID）、关键词（支持多词）或类型查询 Notion 长期记忆原文。",
+    promptSnippet: "recall: fetch Notion memory entries by id/short-id prefix or multi-keyword query",
     parameters: SCHEMA_RECALL,
     async execute(_id, params) {
       const query = String(params.query ?? "").trim();
       const rawId = String(params.id ?? "").trim();
-      const kind = KINDS.includes(params.kind as Kind) ? (params.kind as Kind) : undefined;
+      const kind = ALL_KINDS.includes(params.kind as StoredKind) ? (params.kind as StoredKind) : undefined;
       const source = String(params.source ?? "notion");
       if (source === "archive") {
         const entries = readArchive(query, kind);
@@ -1052,62 +952,63 @@ export default function memoryToolsExtension(pi: ExtensionAPI) {
         return text(`${problem}\n已降级到本地只读归档。\n${formatEntries(entries, total, "本地只读归档（2026-10-22 前）", query, "归档")}`);
       }
       try {
-        // id 优先于 query：目录行末尾的短 id / 完整 pageId 直接取回这一条 + 页面正文。
+        // id 优先于 query：支持完整条目 ID、#短ID 前缀（如 #mv511m）和页面 ID/短后缀。
         if (rawId) {
           const all = await listActive();
-          const hit = findById(kind ? all.filter((e) => e.kind === kind) : all, rawId);
-          if (hit) {
+          const scopeEntries = kind ? all.filter((e) => e.kind === kind) : all;
+          const hits = findEntriesById(scopeEntries, rawId);
+          if (hits.length === 1) {
+            const hit = hits[0];
             const head = formatEntries([hit], all.length, "Notion 长期记忆", rawId);
-            return text(`${head}\npageId：${hit.pageId}（短 id #${shortIdOf(hit.pageId)}）\n${await bodySection(hit.pageId)}`);
+            const shortId = shortEntryId(hit);
+            const pageShort = shortPageId(hit.pageId);
+            const idTag = pageShort && pageShort !== shortId ? `#${shortId} · 短 id #${pageShort}` : `短 id #${shortId}`;
+            return text(`${head}\npageId：${hit.pageId}（${idTag}）\n${await bodySection(hit.pageId)}`);
           }
-          // 记忆条目里没有：目录行本身是索引表的一行（一条 = 一组），按同一个短 id 去索引表取原文。
-          const row = await findIndexRowById(rawId);
-          if (row) {
-            const meta = [
-              `[${row.group || "目录"}] ${row.title || "(无标题)"}`,
-              row.content ? `内容：${row.content}` : "",
-              row.keywords ? `关键词：${row.keywords}` : "",
-              `pageId：${row.pageId}（短 id #${shortIdOf(row.pageId)}）`,
-            ].filter(Boolean);
-            return text(
-              `这是记忆目录的一行（不是单条记忆，正文里列出该组条目）：\n${meta.join("\n")}\n${await bodySection(row.pageId)}`,
-            );
+          if (hits.length > 1) {
+            return text(await formatRecallWithBodies(hits, all.length, "Notion 长期记忆", rawId));
           }
-          return text(`没有找到 id=${rawId} 的记忆条目或目录行（记忆库 active ${all.length} 条）。可以不带 id 再 recall 一次。`);
+          return text(`没有找到 id=${rawId} 的记忆条目（记忆库 active ${all.length} 条）。可以不带 id 改用关键词 recall。`);
         }
+
         const entries = await listActive(kind);
         if (!query) {
           const sorted = [...entries].sort((a, b) => (b.date ?? "").localeCompare(a.date ?? ""));
           return text(formatEntries(sorted, entries.length, "Notion 长期记忆", query));
         }
-        // 先精确包含；没有再按内容词重叠度取前 20，避免日期/虚词把无关条目带进来。
-        const exact = query.length >= 2 ? entries.filter((e) => e.text.includes(query) || (e.keywords ?? "").includes(query)) : [];
+
+        // 先精确子串匹配（大小写不敏感，覆盖标题/正文/关键词）；未命中再走多词 BM25 + 长度归一化排序。
+        const qLower = query.toLowerCase();
+        const exact =
+          qLower.length >= 2
+            ? entries.filter(
+                (e) =>
+                  (e.title ?? "").toLowerCase().includes(qLower) ||
+                  e.text.toLowerCase().includes(qLower) ||
+                  (e.keywords ?? "").toLowerCase().includes(qLower),
+              )
+            : [];
         if (exact.length > 0) {
           const sorted = exact.sort((a, b) => (b.date ?? "").localeCompare(a.date ?? ""));
-          const head = formatEntries(sorted, entries.length, "Notion 长期记忆", query);
-          // 精确命中的条目本来就少：各自附上页面正文，让 recall 返回原文而不是只剩摘要。
-          if (sorted.length > MAX_BODY_ENTRIES) return text(head);
-          const bodies: string[] = [];
-          for (const entry of sorted) {
-            bodies.push(`— ${entry.id}（#${shortIdOf(entry.pageId)} · ${entry.pageId}）\n${await bodySection(entry.pageId)}`);
-          }
-          return text(`${head}\n\n${bodies.join("\n\n")}`);
+          return text(await formatRecallWithBodies(sorted, entries.length, "Notion 长期记忆", query));
         }
+
         const scores = rankByQuery(
           query,
-          entries.map((e) => `${e.text} ${e.keywords ?? ""}`),
+          entries.map((e) => `${e.title ?? ""} ${e.text} ${e.keywords ?? ""}`),
         );
         const top = scores.length ? Math.max(...scores) : 0;
+        const cutoff = Math.max(RECALL_MIN_SCORE, top * RECALL_TOP_RATIO);
         const hit =
-          top < 0.25
+          top <= 0
             ? []
             : entries
                 .map((e, i) => ({ e, score: scores[i] ?? 0 }))
-                .filter((x) => x.score >= Math.max(0.25, top * 0.3))
+                .filter((x) => x.score >= cutoff)
                 .sort((a, b) => b.score - a.score)
                 .slice(0, 20)
                 .map((x) => x.e);
-        return text(formatEntries(hit, entries.length, "Notion 长期记忆", query));
+        return text(await formatRecallWithBodies(hit, entries.length, "Notion 长期记忆", query));
       } catch (error) {
         const entries = readArchive(query, kind);
         const total = readJsonl(archiveFile(currentUser())).length;
@@ -1121,13 +1022,9 @@ export default function memoryToolsExtension(pi: ExtensionAPI) {
   pi.registerTool({
     name: "forget",
     label: "Forget",
-    description: "把 Notion 长期记忆条目归档（软删除，页面保留可恢复）。",
+    description:
+      "归档一条长期记忆（支持 ID、短 ID 或文本片段，页面保留可恢复）。仅在满足以下任一条件时归档：① 用户明确结束/放弃/叫停该事项（叫停单次操作不归档整个项目）；② 可核验的过期/失效（截止已过、关联页或仓库已删、被新代码/配置替代）；③ 已被合并、替代或收进 SYSTEM.md；④ 明显误入（命中一次性链接清单、单次 PR/排错日志、一次性外部事务、代码做不到的能力等黑名单）。绝不因很久没提或召回频率低就归档；不确定的 project 先问用户，不擅自归档。",
     promptSnippet: "forget: archive an entry in Notion memory",
-    promptGuidelines: [
-      "胡同学说\"忘掉…\"\"删掉那条记忆\"时调用；归档前把将归档的条目原文复述给他确认。",
-      "这是归档不是物理删除：只把状态改成 archived，页面保留；不要直接调 Notion API 删页面。",
-      "如果条目之间有矛盾，优先归档旧条；不要按命中频率删。",
-    ],
     parameters: SCHEMA_FORGET,
     async execute(_id, params) {
       const problem = configured();
@@ -1136,8 +1033,15 @@ export default function memoryToolsExtension(pi: ExtensionAPI) {
       if (!target) return text("要归档哪条？给我 id 或文本片段。");
       const reason = String(params.reason ?? "").trim();
       const entries = await listActive();
-      const hit = entries.filter((e) => e.id === target || e.pageId === target || e.pageId.replace(/-/g, "") === target || e.text.includes(target));
+
+      const byId = findEntriesById(entries, target);
+      if (byId.length > 1) return text(formatAmbiguousId(target, byId));
+      const hit =
+        byId.length === 1
+          ? byId
+          : entries.filter((e) => e.text.includes(target) || (e.title ?? "").includes(target));
       if (hit.length === 0) return text(`没有匹配「${target}」的 active 记忆条目。`);
+
       const stamp = new Date().toISOString();
       for (const entry of hit) {
         await call("PATCH", `/pages/${entry.pageId}`, { properties: { 状态: { select: { name: "archived" } } } });
@@ -1159,8 +1063,6 @@ export default function memoryToolsExtension(pi: ExtensionAPI) {
         });
       }
       markCacheDirty();
-      // 归档可能跨多个分类：每个受影响的分类各同步一次自己的目录行。
-      for (const kind of new Set(hit.map((e) => e.kind))) scheduleIndexSync(kind);
       return text(`已归档 ${hit.length} 条（页面保留，可恢复）：\n${hit.map((e) => `- [${e.kind}] ${e.text}`).join("\n")}`);
     },
   });

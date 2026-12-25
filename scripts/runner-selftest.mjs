@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { writeFileSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { loadConfig } from "../src/config.ts";
 import { ExecutionMonitor } from "../src/execution-monitor.ts";
@@ -134,4 +134,37 @@ test("timeout, cancellation, output limits and process failures produce distinct
   assert.equal((await runner.run("oversize", {})).metrics.stopReason, "output_limit");
   assert.equal((await runner.run("failure", {})).metrics.stopReason, "failed");
   assert.equal((await runner.run("normal", {})).ok, true);
+});
+
+test("appendSystemPrompt writes UTF-8 temp file for --append-system-prompt and cleans up on exit or failure", { timeout: 10000 }, async (t) => {
+  const runner = runnerFixture(t);
+  const largeToc = [
+    "[记忆目录]",
+    "以下偏好直接遵守；项目/事实仅列目录，需细节时调 recall（传 #ID 或关键词）。",
+    "## 偏好（直接遵守）",
+    ...Array.from({ length: 80 }, (_, i) => `- 偏好规则 ${i}：回答直接给结论，避免多余寒暄与“双引号”换行。 #taste${String(i).padStart(6, "0")}`),
+    "[系统执行约定] 静态约定内容。",
+    "[CUA] 临时截图清理说明。",
+  ].join("\n\n");
+  assert(largeToc.length > 3500);
+
+  const okRes = await runner.run("inspect-append", { appendSystemPrompt: largeToc });
+  assert.equal(okRes.ok, true);
+  const parsed = JSON.parse(okRes.text);
+  assert.equal(parsed.hasFlag, true);
+  assert.equal(parsed.content, largeToc);
+  assert.equal(parsed.prompt, "inspect-append");
+  assert.equal(existsSync(parsed.file), false, "临时系统提示文件应在子进程退出后自动删除");
+
+  const failRes = await runner.run("inspect-append-fail", { appendSystemPrompt: largeToc });
+  assert.equal(failRes.ok, false);
+  const failParsed = JSON.parse(failRes.text);
+  assert.equal(failParsed.content, largeToc);
+  assert.equal(existsSync(failParsed.file), false, "子进程异常退出也必须清理临时系统提示文件");
+
+  const emptyRes = await runner.run("inspect-append", { appendSystemPrompt: "   \n  " });
+  assert.equal(emptyRes.ok, true);
+  const emptyParsed = JSON.parse(emptyRes.text);
+  assert.equal(emptyParsed.hasFlag, false);
+  assert.equal(emptyParsed.file, null);
 });
