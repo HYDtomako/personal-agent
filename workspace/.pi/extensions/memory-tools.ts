@@ -55,6 +55,11 @@ const MAX_TEXT_LEN = 400;
 const MAX_PROJECT_TEXT_LEN = 200;
 const MAX_PROJECT_ENTRIES = 10;
 const MAX_TITLE_LEN = 34;
+const MAX_BASIS_INPUT_LEN = 100;
+const MAX_BASIS_SNIPPET_LEN = 60;
+const MAX_BASIS_HISTORY = 3;
+const MAX_BASIS_TOTAL_LEN = 300;
+const DATE_PREFIX_RE = /^\d{4}-\d{2}-\d{2}\b/;
 const SIMILAR_THRESHOLD = 0.7;
 const MAX_LIST_LINES = 100;
 const RECALL_MIN_SCORE = 0.05;
@@ -135,7 +140,79 @@ function similarity(a: string, b: string): number {
 function scrub(s: string): string {
   return s
     .replace(/[\w.+-]+@[\w-]+\.[\w.]+/g, "[邮箱已隐藏]")
-    .replace(/(密码|password|token|app_password|密钥)\s*[:：=]\s*\S+/gi, "$1：[已隐藏]");
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{10,}/gi, "Bearer [已隐藏]")
+    .replace(/\b(?:ntn_|ghp_|tvly-|sk-)[A-Za-z0-9_-]{10,}\b/g, "[密钥已隐藏]")
+    .replace(/(密码|password|token|app_password|api[_-]?key|secret|密钥)\s*[:：=]\s*[^\s,，。；;、()（）【】\[\]"'“”‘’「」]+/gi, "$1：[已隐藏]");
+}
+
+function localYmd(date = new Date()): string {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, "0");
+  const d = String(date.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+
+function cleanInlineText(s: string, maxLen: number): string {
+  const normalized = scrub(s).replace(/\s+/g, " ").trim();
+  if (!normalized) return "";
+  return normalized.length > maxLen ? `${normalized.slice(0, maxLen)}…` : normalized;
+}
+
+/**
+ * 格式化「依据」溯源字段（始终经 scrub 脱敏）：
+ *  - 实时对话轮（PI_REQUEST_ID 非空）：附 `req:<前8位>` 锚点；新建/link_to 未传 basis 时自动从 PI_REQUEST_TEXT 兜底摘录
+ *  - 非对话/定时任务（PI_REQUEST_ID 为空）：有 basis 且未带 YYYY-MM-DD 前缀时补本地日期
+ */
+export function formatBasis(
+  rawBasis: string | undefined,
+  opts: {
+    allowEnvFallback: boolean;
+    requestId?: string;
+    requestText?: string;
+    now?: Date;
+  },
+): string | undefined {
+  const ymd = localYmd(opts.now);
+  const reqId = (opts.requestId ?? process.env.PI_REQUEST_ID ?? "").trim();
+  const shortReq = reqId ? reqId.slice(0, 8) : "";
+  const cleanBasis = rawBasis ? cleanInlineText(rawBasis, MAX_BASIS_INPUT_LEN) : "";
+
+  if (cleanBasis) {
+    if (DATE_PREFIX_RE.test(cleanBasis)) return cleanBasis;
+    if (shortReq) return `${ymd} 对话（req:${shortReq}）：${cleanBasis}`;
+    return `${ymd} ${cleanBasis}`;
+  }
+
+  if (!opts.allowEnvFallback || !shortReq) return undefined;
+  const reqText = opts.requestText ?? process.env.PI_REQUEST_TEXT ?? "";
+  const snippet = cleanInlineText(reqText, MAX_BASIS_SNIPPET_LEN);
+  return snippet ? `${ymd} 对话（req:${shortReq}）：「${snippet}」` : `${ymd} 对话（req:${shortReq}）`;
+}
+
+/**
+ * 合并「依据」历史：
+ *  - 未提供新 basis 时原样保留旧值（绝不清空）
+ *  - 提供新 basis 时按 `；` 追加、去重、最多保留最近 3 条且总长控制在 300 字内（优先丢最旧）
+ */
+export function mergeBasis(existingBasis: string | undefined, nextBasis: string | undefined): string | undefined {
+  const incoming = nextBasis ? scrub(nextBasis).replace(/\s+/g, " ").trim() : "";
+  if (!incoming) return existingBasis;
+
+  const existingItems = (existingBasis ?? "")
+    .split("；")
+    .map((item) => scrub(item).replace(/\s+/g, " ").trim())
+    .filter(Boolean);
+  const deduped = existingItems.filter((item) => item !== incoming);
+  deduped.push(incoming);
+
+  const kept = deduped.slice(-MAX_BASIS_HISTORY);
+  while (kept.length > 1 && kept.join("；").length > MAX_BASIS_TOTAL_LEN) {
+    kept.shift();
+  }
+  if (kept.length === 1 && kept[0].length > MAX_BASIS_TOTAL_LEN) {
+    kept[0] = `${kept[0].slice(0, MAX_BASIS_TOTAL_LEN - 1)}…`;
+  }
+  return kept.join("；") || undefined;
 }
 
 function plain(rt: unknown): string {
@@ -656,6 +733,11 @@ const SCHEMA_REMEMBER = {
       type: "string",
       description: "可选检索词，逗号分隔（建议 2-5 个，含常见缩写与全称，如 cf,Cloudflare）",
     },
+    basis: {
+      type: "string",
+      description:
+        "可选依据/来源（建议 ≤100 字，如用户原话摘录或核验过的文件名，写入 Notion「依据」列便于溯源；实时对话新建未传时自动按本轮请求摘要补齐，merge_with 未传时保留原依据）",
+    },
   },
   required: ["text"],
 };
@@ -692,8 +774,8 @@ export default function memoryToolsExtension(pi: ExtensionAPI) {
     name: "remember",
     label: "Remember",
     description:
-      "写入或更新一条 Notion 长期记忆。写入前先检查本轮 [记忆目录]，同主题条目（含缩写/别名如 cf 与 Cloudflare、ca 与 pa）务必用 merge_with 合并更新，不要重复新建；建议提供 10-20 字简洁 title。仅 3 类：memory=事实配置，taste=偏好原则，project=项目约定（上限 10 条、单条 ≤200 字）；profile 与 context 已退役不可写，临时/一次性事项不入长期记忆。不存一次性链接清单、单次 PR/排错日志、一次性外部事务、SYSTEM.md 已有规则、代码做不到的能力或未采纳的外部观点。",
-    promptSnippet: "remember: persist or merge an entry in Notion memory (3 kinds: memory/taste/project; check [记忆目录] first, merge_with same-topic entries, pass 10-20 char title)",
+      "写入或更新一条 Notion 长期记忆。写入前先检查本轮 [记忆目录]，同主题条目（含缩写/别名如 cf 与 Cloudflare、ca 与 pa）务必用 merge_with 合并更新，不要重复新建；建议提供 10-20 字简洁 title 和简短 basis（来源/原话摘录，≤100 字，便于溯源）。仅 3 类：memory=事实配置，taste=偏好原则，project=项目约定（上限 10 条、单条 ≤200 字）；profile 与 context 已退役不可写，临时/一次性事项不入长期记忆。不存一次性链接清单、单次 PR/排错日志、一次性外部事务、SYSTEM.md 已有规则、代码做不到的能力或未采纳的外部观点。",
+    promptSnippet: "remember: persist or merge an entry in Notion memory (3 kinds: memory/taste/project; check [记忆目录] first, merge_with same-topic entries, pass 10-20 char title and concise basis)",
     parameters: SCHEMA_REMEMBER,
     async execute(_id, params) {
       const problem = configured();
@@ -718,6 +800,7 @@ export default function memoryToolsExtension(pi: ExtensionAPI) {
       }
 
       const explicitTitle = String(params.title ?? "").trim() || undefined;
+      const rawBasis = params.basis === undefined ? undefined : String(params.basis).trim() || undefined;
       const mergeWith = String(params.merge_with ?? "").trim();
       const linkTo = String(params.link_to ?? "").trim();
       const keywords = String(params.keywords ?? "").trim();
@@ -743,7 +826,7 @@ export default function memoryToolsExtension(pi: ExtensionAPI) {
           target.kind === "profile" || target.kind === "context"
             ? scopeOf(raw, kind)
             : target.scope || scopeOf(raw, kind);
-        const basis = target.basis;
+        const basis = mergeBasis(target.basis, formatBasis(rawBasis, { allowEnvFallback: false }));
         const mergedKeywords = keywords || target.keywords;
         const nextTitle = titleOf(raw, explicitTitle);
         await call("PATCH", `/pages/${target.pageId}`, {
@@ -780,11 +863,17 @@ export default function memoryToolsExtension(pi: ExtensionAPI) {
         const target = matches[0];
         const capErr = checkProjectCap(entries, kind);
         if (capErr) return text(capErr);
-        const basis = target.id || target.pageId;
+        const targetRef = target.id || target.pageId;
+        const formattedBasis = formatBasis(rawBasis, { allowEnvFallback: true });
+        const basis = formattedBasis
+          ? formattedBasis.includes(`关联:${targetRef}`)
+            ? formattedBasis
+            : `${formattedBasis}（关联:${targetRef}）`
+          : `关联:${targetRef}`;
         const nextTitle = titleOf(raw, explicitTitle);
         const id = await createEntry(raw, kind, { title: nextTitle, basis, keywords: keywords || undefined });
         markCacheDirty();
-        return text(`已新建并关联（${kind}，id=${id}，标题「${nextTitle}」）→ [${target.kind}] ${basis}：${raw}`);
+        return text(`已新建并关联（${kind}，id=${id}，标题「${nextTitle}」）→ [${target.kind}] ${targetRef}：${raw}`);
       }
 
       if (!params.force_new) {
@@ -797,7 +886,7 @@ export default function memoryToolsExtension(pi: ExtensionAPI) {
         if (best && best.s >= SIMILAR_THRESHOLD) {
           if (best.e.kind === kind) {
             const scope = best.e.scope || scopeOf(raw, kind);
-            const basis = best.e.basis;
+            const basis = mergeBasis(best.e.basis, formatBasis(rawBasis, { allowEnvFallback: false }));
             const mergedKeywords = keywords || best.e.keywords;
             const nextTitle = titleOf(raw, explicitTitle);
             await call("PATCH", `/pages/${best.e.pageId}`, {
@@ -828,7 +917,12 @@ export default function memoryToolsExtension(pi: ExtensionAPI) {
       const capErr = checkProjectCap(entries, kind);
       if (capErr) return text(capErr);
       const nextTitle = titleOf(raw, explicitTitle);
-      const id = await createEntry(raw, kind, { title: nextTitle, keywords: keywords || undefined });
+      const basis = formatBasis(rawBasis, { allowEnvFallback: true });
+      const id = await createEntry(raw, kind, {
+        title: nextTitle,
+        ...(basis ? { basis } : {}),
+        keywords: keywords || undefined,
+      });
       markCacheDirty();
       return text(`已写入 Notion（${kind}，id=${id}，标题「${nextTitle}」）：${raw}`);
     },

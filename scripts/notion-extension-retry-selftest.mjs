@@ -30,9 +30,9 @@ function loadTools(mod) {
   return tools;
 }
 
-const memoryTools = loadTools(
-  await import(pathToFileURL(path.join(root, "workspace/.pi/extensions/memory-tools.ts")).href),
-);
+const memoryMod = await import(pathToFileURL(path.join(root, "workspace/.pi/extensions/memory-tools.ts")).href);
+const memoryTools = loadTools(memoryMod);
+const { formatBasis, mergeBasis } = memoryMod;
 const notionTools = loadTools(
   await import(pathToFileURL(path.join(root, "workspace/.pi/extensions/notion-tools.ts")).href),
 );
@@ -356,6 +356,221 @@ async function main() {
     assert.match(out, /命中 4 条/);
     assert.doesNotMatch(out, /页面正文要点/);
     assert.equal(fetchCount, 1, "超过 3 条就只查属性列");
+  });
+
+  // ── remember `basis`（依据）来源追踪、脱敏、合并与关联 ──
+  async function withReqEnv(env, fn) {
+    const prevId = process.env.PI_REQUEST_ID;
+    const prevText = process.env.PI_REQUEST_TEXT;
+    if (env.id === undefined) delete process.env.PI_REQUEST_ID;
+    else process.env.PI_REQUEST_ID = env.id;
+    if (env.text === undefined) delete process.env.PI_REQUEST_TEXT;
+    else process.env.PI_REQUEST_TEXT = env.text;
+    try {
+      return await fn();
+    } finally {
+      if (prevId === undefined) delete process.env.PI_REQUEST_ID;
+      else process.env.PI_REQUEST_ID = prevId;
+      if (prevText === undefined) delete process.env.PI_REQUEST_TEXT;
+      else process.env.PI_REQUEST_TEXT = prevText;
+    }
+  }
+
+  function installRememberMock(existingPages = []) {
+    const writes = [];
+    installFetch((_n, args) => {
+      const url = String(args[0]);
+      const init = args[1] ?? {};
+      const method = String(init.method ?? "GET").toUpperCase();
+      const body = typeof init.body === "string" ? JSON.parse(init.body) : undefined;
+      if (method === "POST" && url.includes("/data_sources/") && url.endsWith("/query")) {
+        return jsonResponse(200, { object: "list", results: existingPages, has_more: false });
+      }
+      if (method === "GET" && url.includes("/blocks/") && url.includes("/children")) {
+        return jsonResponse(200, { object: "list", results: [], has_more: false });
+      }
+      if (method === "DELETE" && url.includes("/blocks/")) {
+        return jsonResponse(200, { object: "block", archived: true });
+      }
+      writes.push({ method, url, body });
+      return jsonResponse(200, { object: "page", id: "new-page-id" });
+    });
+    return writes;
+  }
+
+  function basisPropOf(write) {
+    return (write?.body?.properties?.["依据"]?.rich_text ?? []).map((x) => x.text?.content ?? "").join("");
+  }
+
+  await test("remember basis: 实时对话自动挂 req 锚点，保留已有 YYYY-MM-DD 前缀", async () => {
+    const fixedNow = new Date(2026, 11, 25, 16, 0, 0);
+    assert.equal(
+      formatBasis("用户说以后叫 cf", { allowEnvFallback: true, requestId: "abcdef12-3456-7890", now: fixedNow }),
+      "2026-12-25 对话（req:abcdef12）：用户说以后叫 cf",
+    );
+    assert.equal(
+      formatBasis("2026-12-20 用户原话：以后用深色主题", { allowEnvFallback: true, requestId: "abcdef12-3456", now: fixedNow }),
+      "2026-12-20 用户原话：以后用深色主题",
+    );
+
+    const writes = installRememberMock([]);
+    await withReqEnv({ id: "9f8e7d6c-1111-2222", text: "随便一句" }, async () => {
+      await memoryTools.remember.execute("1", {
+        text: "胡同学偏好纯文本简短回复",
+        title: "偏爱简短纯文本",
+        kind: "taste",
+        basis: "用户明确要求少铺垫",
+      });
+    });
+    const post = writes.find((w) => w.method === "POST" && w.url.endsWith("/pages"));
+    assert.ok(post, "应新建页面");
+    assert.match(basisPropOf(post), /^\d{4}-\d{2}-\d{2} 对话（req:9f8e7d6c）：用户明确要求少铺垫$/);
+  });
+
+  await test("remember basis: 未传 basis 时从 PI_REQUEST_TEXT 自动摘录（含空文本兜底）", async () => {
+    const fixedNow = new Date(2026, 11, 25, 16, 0, 0);
+    const longMsg = "第一行要求\n第二行补充：" + "很长的原话内容".repeat(20);
+    const fallback = formatBasis(undefined, { allowEnvFallback: true, requestId: "12345678-aaaa", requestText: longMsg, now: fixedNow });
+    assert.match(fallback, /^2026-12-25 对话（req:12345678）：「第一行要求 第二行补充：.+…」$/);
+    assert.ok(!fallback.includes("\n"), "摘录必须单行化");
+
+    assert.equal(
+      formatBasis(undefined, { allowEnvFallback: true, requestId: "12345678-aaaa", requestText: "   ", now: fixedNow }),
+      "2026-12-25 对话（req:12345678）",
+    );
+
+    const writes = installRememberMock([]);
+    await withReqEnv({ id: "cafe1234-9999", text: "记住：周三下午不排会" }, async () => {
+      await memoryTools.remember.execute("1", {
+        text: "周三下午不安排会议",
+        title: "周三下午不排会",
+        kind: "memory",
+      });
+    });
+    const post = writes.find((w) => w.method === "POST" && w.url.endsWith("/pages"));
+    assert.match(basisPropOf(post), /^\d{4}-\d{2}-\d{2} 对话（req:cafe1234）：「记住：周三下午不排会」$/);
+  });
+
+  await test("remember basis: scrub() 彻底脱敏邮箱、密钥、Bearer 与平台令牌前缀", async () => {
+    const dirtyBasis =
+      "联系 alice@example.com，password: superSecret123，Bearer myTopSecretJwt，ntn_1234567890abcdef，ghp_abcdefghij1234567890，tvly-dev-secretkey99，sk-live1234567890abcd";
+    const writes = installRememberMock([]);
+    await withReqEnv({ id: "sec12345-0000", text: dirtyBasis }, async () => {
+      await memoryTools.remember.execute("1", {
+        text: "对外通知只走专用渠道",
+        title: "通知渠道约定",
+        kind: "memory",
+        basis: dirtyBasis,
+      });
+    });
+    const post = writes.find((w) => w.method === "POST" && w.url.endsWith("/pages"));
+    const savedBasis = basisPropOf(post);
+    assert.ok(savedBasis.includes("[邮箱已隐藏]"));
+    for (const secret of ["alice@example.com", "superSecret123", "myTopSecretJwt", "ntn_1234567890abcdef", "ghp_abcdefghij1234567890", "tvly-dev-secretkey99", "sk-live1234567890abcd"]) {
+      assert.ok(!savedBasis.includes(secret), `依据列绝不能泄露敏感串 ${secret}，实际：${savedBasis}`);
+    }
+  });
+
+  await test("remember basis: merge_with 省略时保留原依据，传入时追加去重并最多留最近 3 条且 ≤300 字", async () => {
+    // 纯函数验证最近 3 条 + 去重 + 300 字上限
+    assert.equal(mergeBasis("2026-12-01 旧依据", undefined), "2026-12-01 旧依据");
+    assert.equal(
+      mergeBasis("2026-12-01 第一条；2026-12-02 第二条；2026-12-03 第三条", "2026-12-04 第四条"),
+      "2026-12-02 第二条；2026-12-03 第三条；2026-12-04 第四条",
+    );
+    assert.equal(
+      mergeBasis("2026-12-01 重复项；2026-12-02 中间项", "2026-12-01 重复项"),
+      "2026-12-02 中间项；2026-12-01 重复项",
+    );
+    const capped = mergeBasis(`${"甲".repeat(160)}；${"乙".repeat(160)}`, "丙".repeat(160));
+    assert.ok(capped.length <= 300, `合并后依据应 ≤300 字，实际 ${capped.length}`);
+    assert.ok(capped.includes("丙".repeat(160)), "超长裁剪应优先保留最新依据");
+
+    // 端到端 merge_with：省略 basis 不清空原有依据
+    const targetPage = memoryPage(PAGE_ID, "旧版本项目说明", "project");
+    targetPage.properties.ID = { rich_text: [{ plain_text: "proj0001" }] };
+    targetPage.properties["依据"] = { rich_text: [{ plain_text: "2026-12-01 初始依据" }] };
+
+    const writesKeep = installRememberMock([targetPage]);
+    await withReqEnv({ id: "merge111-aaaa", text: "更新一下" }, async () => {
+      await memoryTools.remember.execute("1", {
+        text: "更新后项目说明",
+        kind: "project",
+        merge_with: "proj0001",
+      });
+    });
+    const patchKeep = writesKeep.find((w) => w.method === "PATCH" && w.url.includes(`/pages/${PAGE_ID}`));
+    assert.equal(basisPropOf(patchKeep), "2026-12-01 初始依据", "merge_with 未传 basis 时不得清空原依据");
+
+    // 端到端 merge_with：传入新 basis 追加保留历史
+    const writesAppend = installRememberMock([targetPage]);
+    await withReqEnv({ id: "merge222-bbbb", text: "补充一句" }, async () => {
+      await memoryTools.remember.execute("1", {
+        text: "再次更新项目说明",
+        kind: "project",
+        merge_with: "proj0001",
+        basis: "核对 README.md",
+      });
+    });
+    const patchAppend = writesAppend.find((w) => w.method === "PATCH" && w.url.includes(`/pages/${PAGE_ID}`));
+    assert.match(basisPropOf(patchAppend), /^2026-12-01 初始依据；\d{4}-\d{2}-\d{2} 对话（req:merge222）：核对 README\.md$/);
+  });
+
+  await test("remember basis: link_to 组合可读依据与 关联:<id>，定时任务无 PI_REQUEST_ID 正常格式化", async () => {
+    const targetPage = memoryPage(PAGE_ID, "写作不要分碎段", "taste");
+    targetPage.properties.ID = { rich_text: [{ plain_text: "taste009" }] };
+
+    // 实时对话 link_to + 显式 basis
+    const writesLive = installRememberMock([targetPage]);
+    await withReqEnv({ id: "link1111-aaaa", text: "补一条关联" }, async () => {
+      await memoryTools.remember.execute("1", {
+        text: "长文只在列表与代码块处分段",
+        title: "长文分段规则",
+        kind: "taste",
+        link_to: "taste009",
+        basis: "用户点名批评碎段",
+      });
+    });
+    const postLive = writesLive.find((w) => w.method === "POST" && w.url.endsWith("/pages"));
+    assert.match(basisPropOf(postLive), /^\d{4}-\d{2}-\d{2} 对话（req:link1111）：用户点名批评碎段（关联:taste009）$/);
+
+    // 非对话定时任务（无 PI_REQUEST_ID）：link_to 无 basis 仅落 关联:<id>
+    const writesSchedLink = installRememberMock([targetPage]);
+    await withReqEnv({ id: undefined, text: undefined }, async () => {
+      await memoryTools.remember.execute("1", {
+        text: "笔记保持完整段落结构",
+        title: "笔记段落结构",
+        kind: "taste",
+        link_to: "taste009",
+      });
+    });
+    const postSchedLink = writesSchedLink.find((w) => w.method === "POST" && w.url.endsWith("/pages"));
+    assert.equal(basisPropOf(postSchedLink), "关联:taste009");
+
+    // 非对话定时任务（无 PI_REQUEST_ID）：传入周整理 basis 加本地日期前缀
+    const writesSched = installRememberMock([]);
+    await withReqEnv({ id: undefined, text: undefined }, async () => {
+      await memoryTools.remember.execute("1", {
+        text: "每周一晚整理 Notion 记忆",
+        title: "记忆周整理约定",
+        kind: "memory",
+        basis: "周整理（user:msg-42）：「以后每周一整理」",
+      });
+    });
+    const postSched = writesSched.find((w) => w.method === "POST" && w.url.endsWith("/pages"));
+    assert.match(basisPropOf(postSched), /^\d{4}-\d{2}-\d{2} 周整理（user:msg-42）：「以后每周一整理」$/);
+
+    // 非对话定时任务未传 basis 保持为空
+    const writesSchedEmpty = installRememberMock([]);
+    await withReqEnv({ id: undefined, text: undefined }, async () => {
+      await memoryTools.remember.execute("1", {
+        text: "纯测试无依据条目",
+        title: "无依据条目",
+        kind: "memory",
+      });
+    });
+    const postSchedEmpty = writesSchedEmpty.find((w) => w.method === "POST" && w.url.endsWith("/pages"));
+    assert.equal(basisPropOf(postSchedEmpty), "");
   });
 
   await test("notion_search 网络错误重试 3 次，文案含 cause", async () => {    installFetch(() => {
