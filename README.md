@@ -116,7 +116,7 @@ PA 通过 Herdr 原生接入 Google Antigravity CLI（`herdr agent start <name> 
 
 ## 历史会话检索（Obelisk）
 
-后台 CA 执行项目时，可以用 [Obelisk](https://github.com/tommy0103/obelisk) 把这个项目分散在不同 CA 里的历史会话当作数据源。它把各 coding agent 的本地会话记录统一索引进一个 SQLite 库（`~/.obelisk/obelisk.sqlite`），agent 现场写一小段 JS 查询索引、拿到证据再回答。
+项目开发过程中的历史决策、排障原因和方案取舍往往分散在不同 coding agent（CA）里。可以用 [Obelisk](https://github.com/tommy0103/obelisk) 把各 coding agent 的本地会话记录统一索引进一个 SQLite 库（`~/.obelisk/obelisk.sqlite`），按需写一小段 JS 查询索引、拿到证据再回答。
 
 适合这类问题：
 
@@ -132,9 +132,15 @@ obelisk install   # 把 skill 装到检测到的 agent 目录
 obelisk --build   # 建立本地索引
 ```
 
-PA 这边只索引 Codex 和 Antigravity CLI 两个来源：`~/.obelisk/settings.json` 的 `providerRoots` 把其余来源指向空目录；`obelisk --build` 之后可以在 `~/.obelisk/obelisk.sqlite` 的 `sessions.source` 里确认只有这两类会话。skill 装在 `~/.agents/skills/obelisk`（Codex）和 `~/.gemini/config/skills/obelisk`（Antigravity CLI）。
+索引来源可以在 `~/.obelisk/settings.json` 的 `providerRoots` 里按需开关（将不需要的来源指向空目录即可屏蔽）：
 
-它挂在 CA 那一侧，PA 本身不调用也不需要在配置里启用：`agent_dispatch` 派出的 CA 能看到这个 skill，遇到和“之前/上次”有关的问题会自己去查（`obelisk --search` / `obelisk --query`）。
+- **CLI 与桌面端独立索引**：除了 Codex、Antigravity CLI 等命令行工具外，桌面端 IDE 会话（如 Antigravity Desktop，其本地日志与 CLI 分目录存放）也可以一并开启。Obelisk 对源目录只读，不同来源使用各自的前缀入库，互不覆盖。
+- **同时挂给 CA 与 `personal-agent`**：skill 装在 `~/.agents/skills/obelisk`（Codex）和 `~/.gemini/config/skills/obelisk`（Antigravity CLI）后，也可以再建软链/目录联接挂到 `~/.pi/agent/skills/obelisk`，让 `personal-agent` 以只读方式调用：
+  - 用户回查某个项目里直接和 CA 聊过的方案或修复过程时，通过 `obelisk --query` / `obelisk --search` 检索（不直接用脚本裸连 `obelisk.sqlite`，也不自动跑 `obelisk --attune`）。
+  - 派发非一次性项目任务前，可先快速查看目标项目最近 1–3 个相关会话，把关键前情约束带进任务说明，避免后台 CA 重复踩坑。
+- **按项目目录限定范围**：检索时只看绑定到具体项目目录（`cwd` / `project_path`）的开发会话，跳过无项目目录的普通闲聊与临时/测试目录，减少噪声。
+
+建立索引后可在 `~/.obelisk/obelisk.sqlite` 的 `sessions.source` 里确认已启用的来源。
 
 ## 委派执行模式
 
